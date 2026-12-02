@@ -21,6 +21,10 @@ jobs:
   build:
     name: Build and validate distributions
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        # The Python package is self-contained in py/.
+        working-directory: py
 
     steps:
       - name: Check out repository
@@ -31,9 +35,14 @@ jobs:
         with:
           python-version: "3.14"
 
+      # The repository's README, LICENSE and NOTICE are the package's: copied
+      # in at build time so py/ never holds a copy that can fall behind.
+      - name: Copy repository README, LICENSE and NOTICE into the package
+        run: cp ../README.md ../LICENSE ../NOTICE .
+
       - name: Verify tag matches package version
         if: inputs.verify-tag
-        run: python -c "import os, tomllib; version = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; tag = os.environ['GITHUB_REF_NAME']; assert tag == f'v{version}', f'tag {tag!r} does not match package version {version!r}'"
+        run: python -c "import os, tomllib; version = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; tag = os.environ['GITHUB_REF_NAME']; assert tag == f'py/v{version}', f'tag {tag!r} does not match package version {version!r}'"
 
       - name: Install package and dependencies
         if: inputs.run-tests
@@ -41,7 +50,7 @@ jobs:
 
       - name: Run unit tests
         if: inputs.run-tests
-        run: python -m unittest discover -v -s test -p "*_test.py"
+        run: python -m unittest discover -v -s tests -t . -p "*_test.py"
 
       - name: Install packaging tools
         run: python -m pip install --upgrade build twine
@@ -55,13 +64,14 @@ jobs:
       - name: Install built wheel
         run: python -m pip install --force-reinstall dist/*.whl
 
+      # gRPC is loaded only for a sandbox that uses it, not on import.
       - name: Verify installed package
-        run: python -I -c "import importlib.metadata as metadata, tomllib; import thunder_sandbox; expected = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert metadata.version('thunder-sandbox') == expected; assert thunder_sandbox.__version__ == expected; assert thunder_sandbox.Sandbox.__name__ == 'Sandbox'; assert thunder_sandbox.Client.__name__ == 'Client'; assert thunder_sandbox.Process.__name__ == 'Process'; assert callable(thunder_sandbox.Sandbox.create_async); assert callable(thunder_sandbox.Client.create_sandbox_async); assert callable(thunder_sandbox.Process.wait_async)"
+        run: python -I -c "import importlib.metadata as metadata, importlib.resources as resources, sys, tomllib; import thunder_sandbox; expected = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert metadata.version('thunder-sandbox') == expected; assert thunder_sandbox.__version__ == expected; assert resources.files('thunder_sandbox').joinpath('py.typed').is_file(); assert 'grpc' not in sys.modules; assert callable(thunder_sandbox.Sandbox.create) and callable(thunder_sandbox.Sandbox.create_async); assert callable(thunder_sandbox.Client.default); assert callable(thunder_sandbox.Image.from_registry); assert callable(thunder_sandbox.Process.wait_async)"
 
       - name: Upload distributions
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: distributions
-          path: dist/
+          path: py/dist/
           if-no-files-found: error
           retention-days: 7
