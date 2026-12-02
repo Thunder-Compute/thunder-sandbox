@@ -601,24 +601,32 @@ class Client:
             raise ConnectionError("Thunder returned an invalid build context upload") from error
         request_headers = {str(key): str(value) for key, value in headers.items()}
         request_headers["Content-Length"] = str(context.archive_bytes)
+
+        async def archive_chunks() -> AsyncGenerator[bytes, None]:
+            # A plain byte stream: a file object would make aiohttp add a
+            # Content-Disposition (and Content-Type) the URL was not signed for.
+            with context.archive_path.open("rb") as archive:
+                while chunk := await asyncio.to_thread(archive.read, 1 << 20):
+                    yield chunk
+
         delay = 1.0
         async with aiohttp.ClientSession() as session:
             while True:
                 try:
-                    with context.archive_path.open("rb") as archive:
-                        async with session.put(
-                            url,
-                            data=archive,
-                            headers=request_headers,
-                            timeout=aiohttp.ClientTimeout(total=max(60.0, deadline - time.time())),
-                        ) as response:
-                            if response.status < 300:
-                                return
-                            detail = (await response.text())[:200]
-                            if response.status < 500 and response.status != 429:
-                                raise ConnectionError(
-                                    f"object storage refused the build context upload (HTTP {response.status}): {detail}"
-                                )
+                    async with session.put(
+                        url,
+                        data=archive_chunks(),
+                        headers=request_headers,
+                        skip_auto_headers=["Content-Type"],
+                        timeout=aiohttp.ClientTimeout(total=max(60.0, deadline - time.time())),
+                    ) as response:
+                        if response.status < 300:
+                            return
+                        detail = (await response.text())[:200]
+                        if response.status < 500 and response.status != 429:
+                            raise ConnectionError(
+                                f"object storage refused the build context upload (HTTP {response.status}): {detail}"
+                            )
                 except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
                     pass
                 if time.time() + delay >= deadline:
