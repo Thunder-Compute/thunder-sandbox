@@ -44,12 +44,19 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
         return Sandbox(mock.Mock(), replace(READY_VM, **info))  # type: ignore[arg-type]
 
     @needs_grpc
-    async def test_a_ready_vm_with_the_gateway_uses_grpc(self) -> None:
-        self.assertIsInstance(await self.sandbox()._get_channel(), GRPCChannel)
+    async def test_a_vm_root_sandbox_uses_only_grpc(self) -> None:
+        # Ready or not, with or without the gateway reported: never SSH.
+        for info in (
+            {},
+            {"gateway_enabled": False},
+            {"status": SandboxStatus.CREATED, "gateway_enabled": False},
+        ):
+            with self.subTest(info=info):
+                self.assertIsInstance(await self.sandbox(**info)._get_channel(), GRPCChannel)
 
     async def test_other_sandboxes_use_ssh(self) -> None:
         for info, kind in (
-            ({"gateway_enabled": False}, SSHChannel),
+            ({"gateway_enabled": False, "timing_sensitive": True}, SSHChannel),
             ({"gateway_enabled": False, "vm": False, "timing_sensitive": True}, SSHChannel),
             ({"gateway_enabled": False, "vm": False}, SSHDockerChannel),
             ({"gateway_enabled": False, "vm": False, "image_id": None}, SSHHostChannel),
@@ -58,26 +65,23 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(type(await self.sandbox(**info)._get_channel()), kind)
 
     @needs_grpc
-    async def test_a_choice_made_before_ready_is_replaced_once_ready(self) -> None:
-        # The API reports gateway_enabled only while the sandbox is ready.
+    async def test_the_choice_is_kept(self) -> None:
         sandbox = self.sandbox(status=SandboxStatus.CREATED, gateway_enabled=False)
-        early = await sandbox._get_channel()
-        self.assertIsInstance(early, SSHChannel)
-        with mock.patch.object(SSHChannel, "close", mock.AsyncMock()) as close:
-            sandbox._info = READY_VM
-            ready = await sandbox._get_channel()
-        self.assertIsInstance(ready, GRPCChannel)
-        close.assert_awaited_once()
-        self.assertIs(await sandbox._get_channel(), ready)
-
-    @needs_grpc
-    async def test_a_choice_made_while_ready_is_kept(self) -> None:
-        sandbox = self.sandbox()
         channel = await sandbox._get_channel()
-        # Stopped: the API no longer reports the gateway.
+        sandbox._info = READY_VM
+        self.assertIs(await sandbox._get_channel(), channel)
         sandbox._info = replace(READY_VM, status=SandboxStatus.FINISHED, gateway_enabled=False)
         self.assertIs(await sandbox._get_channel(), channel)
 
+    async def test_a_closed_channel_is_replaced(self) -> None:
+        # terminate closes the channel; the next call must not reach a closed
+        # connection manager.
+        sandbox = self.sandbox(gateway_enabled=False, timing_sensitive=True)
+        channel = await sandbox._get_channel()
+        await sandbox._close_connection()
+        replacement = await sandbox._get_channel()
+        self.assertIsNot(replacement, channel)
+        self.assertIs(type(replacement), SSHChannel)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-"""The channel of a VM sandbox, which boots its image as the whole VM. Deprecated."""
+"""The channel of a timing-sensitive (gVisor) sandbox, over SSH as root. Deprecated."""
 
 from __future__ import annotations
 
@@ -29,7 +29,9 @@ from .spec import (
 
 
 class SSHChannel(_SSHChannelBase):
-    """Commands and files of a VM sandbox, over SSH as root. Deprecated.
+    """Commands and files of a timing-sensitive sandbox, over SSH as root.
+    Deprecated. ``Sandbox`` never uses it for a VM-root sandbox, which is
+    reached over gRPC only.
 
     Fixed behaviour beyond the support table:
 

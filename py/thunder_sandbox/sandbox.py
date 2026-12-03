@@ -96,9 +96,6 @@ class Sandbox:
         self._client = client
         self._info = info
         self._channel: ExecutionChannel | None = None
-        # Whether the channel was chosen before the sandbox was ready, and may
-        # be replaced once it is (see _get_channel).
-        self._channel_provisional = False
         self.filesystem = Filesystem(self)
         self.network = Network(self)
 
@@ -812,7 +809,7 @@ class Sandbox:
         - ``umask``: the process's umask. Default ``0o022``.
         - ``pty``: run in a terminal. Its stdin is the terminal, stdout carries
           all output, and stderr is empty. Needs both streams captured and no
-          ``retain``. On a ready VM sandbox (over gRPC) it survives lost
+          ``retain``. On a VM-root sandbox (over gRPC) it survives lost
           connections like any process; over SSH (a timing-sensitive
           sandbox, or one from before SDK 1.0) it ends with the connection
           that started it.
@@ -829,7 +826,7 @@ class Sandbox:
           ``Process.cleanup``, so it can still be read through
           ``get_process``. Without a PTY only. Default False: the output is
           removed once the process has ended and every captured stream has
-          been read to the end. Over gRPC (a ready VM sandbox) that happens
+          been read to the end. Over gRPC (a VM-root sandbox) that happens
           4 minutes later, and output never read to the end is removed an
           hour after the process ended. Over SSH (a timing-sensitive
           sandbox, or one from before SDK 1.0) it happens at once, and
@@ -969,41 +966,33 @@ class Sandbox:
     # ------------------------------------------------------------ internals
 
     async def _get_channel(self) -> ExecutionChannel:
-        """The sandbox's channel, chosen from what the sandbox is.
+        """The sandbox's channel, chosen from what the sandbox is, which never
+        changes, so the first choice is kept.
 
-        - gRPC when the API reports ``gateway_enabled``: a ready sandbox
-          that boots its image as the whole VM.
-        - SSH as root in the sandbox's own environment for any other VM:
-          a timing-sensitive sandbox, or a VM sandbox that isn't ready yet.
-          The API reports these with ``vm``; a timing-sensitive one is also
-          recognised by ``timing_sensitive``, whatever ``vm`` says.
+        - gRPC, through Thunder's gateways, for a sandbox that boots its image
+          as the whole VM (VM-root): the API reports ``vm`` without
+          ``timing_sensitive``. Only gRPC, whether or not it is ready yet: a
+          call to one that isn't ready, or whose gateway route isn't up yet,
+          is retried as any unreachable call is (see ``grpc_channel``).
+        - SSH as root in the sandbox's own environment for a timing-sensitive
+          sandbox, recognised by ``timing_sensitive`` whatever ``vm`` says.
         - Of sandboxes from before SDK 1.0, one with an image runs it as a
           container in its VM (SSH-Docker), and one without runs on the VM
           itself (SSH-Host).
-
-        The API reports ``gateway_enabled`` only while the sandbox is ready,
-        so a choice made before then is replaced once it is: an SSH channel
-        can't reach a sandbox that isn't ready, so nothing is lost. A choice
-        made while ready is kept.
         """
-        info = self._info
-        wanted = _channel_type(info)
-        if (
-            self._channel is not None
-            and self._channel_provisional
-            and type(self._channel) is not wanted
-        ):
-            stale, self._channel = self._channel, None
-            await stale.close()
         if self._channel is None:
             # A callable, so the channel sees the info a refresh replaces.
-            self._channel = wanted(self._client, lambda: self._info)
-            self._channel_provisional = info.status is not SandboxStatus.READY
+            self._channel = _channel_type(self._info)(self._client, lambda: self._info)
         return self._channel
 
     async def _close_connection(self) -> None:
-        if self._channel is not None:
-            await self._channel.close()
+        # Dropped once closed, so a later call (on a stopped sandbox, or after
+        # a stop that failed) gets a new channel and its answer, not a closed
+        # connection's. The new one is of the same kind: the choice depends
+        # only on what never changes.
+        channel, self._channel = self._channel, None
+        if channel is not None:
+            await channel.close()
 
     async def _refresh_while_waiting(
         self, deadline: float | None, failing_since: float | None
@@ -1559,13 +1548,13 @@ _ChannelType = Callable[[Client, Callable[[], SandboxInfo]], ExecutionChannel]
 
 def _channel_type(info: SandboxInfo) -> _ChannelType:
     """The channel ``_get_channel`` uses for a sandbox described by ``info``."""
-    if info.gateway_enabled:
+    if info.timing_sensitive:
+        return SSHChannel
+    if info.vm or info.gateway_enabled:
         # Imported here: gRPC takes a while to load, and only these use it.
         from .channels.grpc_channel import GRPCChannel
 
         return GRPCChannel
-    if info.vm or info.timing_sensitive:
-        return SSHChannel
     if info.image_id:
         return SSHDockerChannel
     return SSHHostChannel

@@ -27,8 +27,9 @@ Three things make a call:
   has passed without progress. Streams resume at their offset; an upload asks
   the sandbox how much it has.
 
-``Sandbox`` uses it for every sandbox the API reports ``gateway_enabled``:
-a ready sandbox that boots its image as the whole VM.
+``Sandbox`` uses it, and only it, for every sandbox that boots its image as
+the whole VM (VM-root: the API reports ``vm`` without ``timing_sensitive``),
+from before it is ready.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ import shutil
 import tempfile
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -73,9 +75,10 @@ from .._common.types import (
     SandboxInfo,
     SandboxMetrics,
 )
-from ._direct import thunder_sandbox_pb2 as pb
-from ._direct import thunder_sandbox_pb2_grpc as pb_grpc
+from .._sync import AsyncBridge, bridge
 from ._jobs import new_job_id
+from ._rpc import thunder_sandbox_pb2 as pb
+from ._rpc import thunder_sandbox_pb2_grpc as pb_grpc
 from ._transfer import (
     STAGE_PREFIX,
     check_upload_source,
@@ -282,6 +285,29 @@ class _Probe:
     serving: bool
 
 
+# Channels still open, and the bridge that closes them when it stops. An open
+# grpc.aio channel can block interpreter exit (seen with grpcio 1.66).
+_open_channels: weakref.WeakSet[grpc.aio.Channel] = weakref.WeakSet()
+_closing_bridge: weakref.ref[AsyncBridge] | None = None
+
+
+def _close_at_exit(channel: grpc.aio.Channel) -> None:
+    """Close ``channel`` when the bridge stops, if nothing closed it first.
+    Called on the bridge, where every channel is made."""
+    global _closing_bridge
+    _open_channels.add(channel)
+    owner = bridge()
+    if _closing_bridge is None or _closing_bridge() is not owner:
+        owner.add_cleanup(_close_open_channels)
+        _closing_bridge = weakref.ref(owner)
+
+
+async def _close_open_channels() -> None:
+    for channel in list(_open_channels):
+        with contextlib.suppress(Exception):
+            await channel.close(grace=None)
+
+
 def _open(address: str, gateways: _Gateways) -> _Connection:
     if gateways.ca_bundle is None:
         channel = grpc.aio.insecure_channel(address, options=_CHANNEL_OPTIONS)
@@ -295,6 +321,7 @@ def _open(address: str, gateways: _Gateways) -> _Connection:
             ]
         credentials = grpc.ssl_channel_credentials(root_certificates=gateways.ca_bundle)
         channel = grpc.aio.secure_channel(address, credentials, options=options)
+    _close_at_exit(channel)
     return _Connection(
         address,
         channel,

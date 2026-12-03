@@ -2,8 +2,10 @@
 
 Each kind of sandbox reached this way has its own channel:
 
-- ``SSHChannel`` (``ssh_channel``): a VM sandbox, which boots its image as the
-  whole VM. The SDK logs in as root and runs commands directly on the VM.
+- ``SSHChannel`` (``ssh_channel``): a timing-sensitive sandbox, its image as a
+  gVisor container. The SDK logs in as root and runs commands directly in it.
+  (VM-root sandboxes, which boot their image as the whole VM, use only the
+  gRPC channel.)
 - ``SSHDockerChannel`` (``ssh_docker_channel``): a container sandbox. Commands
   and files go through ``docker exec`` and ``docker cp`` into the
   ``thunder-sandbox`` container.

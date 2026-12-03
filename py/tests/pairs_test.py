@@ -130,15 +130,15 @@ class WiringTest(unittest.TestCase):
         client._request = mock.AsyncMock(side_effect=Reached)
         client.get_pricing_async = mock.AsyncMock(side_effect=Reached)
         sandbox = thunder.Sandbox(client, info())
-        # Its channel, as _get_channel would cache it, reaches no sandbox.
-        sandbox._channel = mock.Mock(
-            # Closing is cleanup (terminate's finally), not the body under test.
-            close=mock.AsyncMock(),
+        # Its channel reaches no sandbox. Given by _get_channel, not cached in
+        # _channel: terminate drops a cached channel, and later calls run after it.
+        channel = mock.Mock(
             **{
                 name: mock.AsyncMock(side_effect=Reached)
                 for name in ("exec", "attach", "upload", "download")
             },
         )
+        sandbox._get_channel = mock.AsyncMock(return_value=channel)  # type: ignore[method-assign]
         process: thunder.Process[str] = thunder.Process(reaching_handle(), text=True)
         command: thunder.ImageCommand[str] = thunder.ImageCommand(
             reaching_handle(), text=True, entrypoint=(), cmd=("true",), workdir="/",

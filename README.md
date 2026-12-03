@@ -178,7 +178,8 @@ exit_code = process.wait()
 - **Output** is captured by default (`capture_stdout`, `capture_stderr`) and
   read as text, or as bytes with `text=False`.
 - **Input:** `stdin=True` gives the process a stdin: `process.stdin.write(...)`
-  buffers and `process.stdin.drain()` sends.
+  sends in the background, and `process.stdin.drain()` waits until the
+  process has accepted everything written.
 - **Terminals:** `pty=True` runs it in a terminal; `process.resize(rows, cols)`
   changes its size.
 - **Stopping:** `process.terminate()` sends SIGTERM to its process group, then

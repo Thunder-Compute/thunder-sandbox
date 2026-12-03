@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import concurrent.futures
+import threading
 from collections.abc import AsyncIterator
 from typing import Generic, TypeVar, cast
 
@@ -125,63 +127,142 @@ class StreamWriter(Generic[T]):
     ``io.UnsupportedOperation`` from ``drain``. Stdin is never captured or
     kept.
 
-    ``write`` and ``write_eof`` only buffer; ``drain`` sends, in order.
+    ``write`` and ``write_eof`` return at once and start sending in the
+    background, in order: what is written while a send is under way goes
+    with the next one. ``drain`` waits until everything written so far has
+    been accepted by the process, and raises if sending failed. Call it
+    from time to time when writing a lot, so the buffer stays small while a
+    process reads slowly.
 
-    A ``drain`` that fails keeps the chunk it was sending, and every chunk
-    after it, buffered. Whether calling it again helps depends on how the
-    SDK reaches the sandbox:
+    A send that fails stops sending, and keeps the data it was sending, and
+    everything after it, buffered. The next ``drain`` raises the error; the
+    ``drain`` after it, or a ``write``, sends again. Whether that helps
+    depends on how the SDK reaches the sandbox:
 
-    - Over gRPC (a ready VM sandbox), the process outlives the connection:
-      ``drain`` resends from the first chunk the process hasn't accepted,
-      and the sandbox drops bytes it already has.
+    - Over gRPC (a VM-root sandbox), the process outlives the connection:
+      sending again resends from the first byte the process hasn't
+      accepted, and the sandbox drops bytes it already has.
     - Over SSH (a timing-sensitive sandbox, or one from before SDK 1.0), a
       failed send means the session carrying stdin broke: the process
-      attached to it is gone, part of the chunk may already have reached it,
-      and ``drain`` fails again.
+      attached to it is gone, part of the data may already have reached it,
+      and sending fails again.
     """
+
+    # The most one send carries; later data waits for the next one.
+    _BATCH_BYTES = 1 << 20
 
     def __init__(self, handle: ExecHandle, *, text: bool) -> None:
         self._handle = handle
         self._text = text
+        # Written from any thread, sent from the bridge: guarded by _mutex.
+        self._mutex = threading.Lock()
         self._pending: list[bytes] = []
         self._eof_pending = False
         self._closed = False
-        # One drain at a time, so chunks go out in the order they were written.
-        self._lock = asyncio.Lock()
+        self._sending = False
+        self._error: Exception | None = None
+        self._sender: asyncio.Future[None] | concurrent.futures.Future[None] | None = None
+        # On the bridge: the sender notifies it after every step, for drain.
+        self._changed = asyncio.Condition()
 
     def write(self, data: T) -> None:
-        """Buffer ``data``; ``drain`` sends it."""
+        """Buffer ``data`` and start sending it; ``drain`` waits for it."""
         if self._text and not isinstance(data, str):
             raise TypeError(f"write() takes str with text=True, not {type(data).__name__}")
         if not self._text and not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f"write() takes bytes with text=False, not {type(data).__name__}")
-        if self._eof_pending or self._closed:
-            raise ValueError("stdin is closed: write_eof() was called")
         payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
-        if payload:
+        with self._mutex:
+            if self._eof_pending or self._closed:
+                raise ValueError("stdin is closed: write_eof() was called")
+            if not payload:
+                return
             self._pending.append(payload)
+        self._start()
 
     def write_eof(self) -> None:
-        """Close stdin once everything buffered has been sent."""
-        if not self._closed:
+        """Close stdin once everything written before it has been sent."""
+        with self._mutex:
+            if self._closed or self._eof_pending:
+                return
             self._eof_pending = True
+        self._start()
 
     @on_bridge
     async def drain_async(self) -> None:
         """Awaitable form of ``drain``."""
-        async with self._lock:
-            while self._pending:
-                await self._handle.write_stdin(self._pending[0])
-                # Dropped only once accepted, so a failed drain resends it.
-                self._pending.pop(0)
-            if self._eof_pending and not self._closed:
-                await self._handle.close_stdin()
-                self._closed = True
-                self._eof_pending = False
+        async with self._changed:
+            while True:
+                with self._mutex:
+                    error, self._error = self._error, None
+                    outstanding = bool(self._pending) or (self._eof_pending and not self._closed)
+                if error is not None:
+                    # Raised once; the next drain sends again.
+                    raise error
+                if not outstanding:
+                    return
+                self._start()
+                await self._changed.wait()
 
     def drain(self) -> None:
-        """Return once everything buffered has been accepted by the process."""
+        """Return once everything written has been accepted by the process;
+        raise if sending failed."""
         bridge().run(self.drain_async())
+
+    def _start(self) -> None:
+        """Start the sender unless it is running or a failure is still to be
+        reported (by drain, which then calls this again)."""
+        with self._mutex:
+            if self._sending or self._error is not None:
+                return
+            self._sending = True
+        owner = bridge()
+        try:
+            if owner.owns_current_loop():
+                self._sender = asyncio.ensure_future(self._send())
+            else:
+                self._sender = owner._submit(self._send())
+        except BaseException:
+            with self._mutex:
+                self._sending = False
+            raise
+
+    async def _send(self) -> None:
+        """Send what is buffered, a batch at a time, until nothing is left."""
+        try:
+            while True:
+                with self._mutex:
+                    count = size = 0
+                    while count < len(self._pending) and size < self._BATCH_BYTES:
+                        size += len(self._pending[count])
+                        count += 1
+                    eof = not count and self._eof_pending and not self._closed
+                    if not count and not eof:
+                        self._sending = False
+                        break
+                    batch = b"".join(self._pending[:count])
+                if count:
+                    await self._handle.write_stdin(batch)
+                    with self._mutex:
+                        # Dropped only once accepted, so a failed send resends it.
+                        del self._pending[:count]
+                else:
+                    await self._handle.close_stdin()
+                    with self._mutex:
+                        self._closed, self._eof_pending = True, False
+                await self._notify()
+        except Exception as exc:  # noqa: BLE001 - kept for drain to raise
+            with self._mutex:
+                self._error, self._sending = exc, False
+        except BaseException:
+            with self._mutex:
+                self._sending = False
+            raise
+        await self._notify()
+
+    async def _notify(self) -> None:
+        async with self._changed:
+            self._changed.notify_all()
 
 
 class _ProcessBase(Generic[T]):
@@ -322,7 +403,7 @@ class Process(_ProcessBase[T]):
         ``exec``'s ``retain`` for when).
 
         What else goes depends on how the SDK reaches the sandbox. Over gRPC
-        (a ready VM sandbox), the sandbox keeps the process's record, so
+        (a VM-root sandbox), the sandbox keeps the process's record, so
         ``Sandbox.get_process`` still finds it, with no output, for 7 days.
         Over SSH (a timing-sensitive sandbox, or one from before SDK 1.0),
         the record goes too, and ``get_process`` raises ``NotFoundError``.

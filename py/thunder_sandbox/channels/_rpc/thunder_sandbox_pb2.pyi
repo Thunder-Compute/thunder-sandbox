@@ -2,8 +2,7 @@ from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
-from collections.abc import Iterable as _Iterable, Mapping as _Mapping
-from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
+from typing import ClassVar as _ClassVar, Iterable as _Iterable, Mapping as _Mapping, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
@@ -45,7 +44,7 @@ class ProbeResponse(_message.Message):
     server_time_sec: float
     serving: bool
     load: int
-    def __init__(self, backend_rtt_sec: _Optional[float] = ..., server_time_sec: _Optional[float] = ..., serving: _Optional[bool] = ..., load: _Optional[int] = ...) -> None: ...
+    def __init__(self, backend_rtt_sec: _Optional[float] = ..., server_time_sec: _Optional[float] = ..., serving: bool = ..., load: _Optional[int] = ...) -> None: ...
 
 class ExecRequest(_message.Message):
     __slots__ = ("sandbox_id", "exec_id", "args", "workdir", "env", "user_id", "user_name", "group_id", "group_name", "umask", "pty", "capture_stdout", "capture_stderr", "retain", "timeout_sec", "grace_period_sec", "pty_rows", "pty_cols", "pty_term", "stdin")
@@ -96,7 +95,7 @@ class ExecRequest(_message.Message):
     pty_cols: int
     pty_term: str
     stdin: bool
-    def __init__(self, sandbox_id: _Optional[str] = ..., exec_id: _Optional[str] = ..., args: _Optional[_Iterable[bytes]] = ..., workdir: _Optional[bytes] = ..., env: _Optional[_Mapping[str, bytes]] = ..., user_id: _Optional[int] = ..., user_name: _Optional[str] = ..., group_id: _Optional[int] = ..., group_name: _Optional[str] = ..., umask: _Optional[int] = ..., pty: _Optional[bool] = ..., capture_stdout: _Optional[bool] = ..., capture_stderr: _Optional[bool] = ..., retain: _Optional[bool] = ..., timeout_sec: _Optional[float] = ..., grace_period_sec: _Optional[float] = ..., pty_rows: _Optional[int] = ..., pty_cols: _Optional[int] = ..., pty_term: _Optional[str] = ..., stdin: _Optional[bool] = ...) -> None: ...
+    def __init__(self, sandbox_id: _Optional[str] = ..., exec_id: _Optional[str] = ..., args: _Optional[_Iterable[bytes]] = ..., workdir: _Optional[bytes] = ..., env: _Optional[_Mapping[str, bytes]] = ..., user_id: _Optional[int] = ..., user_name: _Optional[str] = ..., group_id: _Optional[int] = ..., group_name: _Optional[str] = ..., umask: _Optional[int] = ..., pty: bool = ..., capture_stdout: bool = ..., capture_stderr: bool = ..., retain: bool = ..., timeout_sec: _Optional[float] = ..., grace_period_sec: _Optional[float] = ..., pty_rows: _Optional[int] = ..., pty_cols: _Optional[int] = ..., pty_term: _Optional[str] = ..., stdin: bool = ...) -> None: ...
 
 class OutputRequest(_message.Message):
     __slots__ = ("sandbox_id", "exec_id", "stream", "offset")
@@ -122,7 +121,7 @@ class OutputChunk(_message.Message):
     offset: int
     data: bytes
     eof: bool
-    def __init__(self, exec_id: _Optional[str] = ..., stream: _Optional[_Union[Stream, str]] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., eof: _Optional[bool] = ...) -> None: ...
+    def __init__(self, exec_id: _Optional[str] = ..., stream: _Optional[_Union[Stream, str]] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., eof: bool = ...) -> None: ...
 
 class InputChunk(_message.Message):
     __slots__ = ("sandbox_id", "exec_id", "offset", "data", "eof")
@@ -136,7 +135,7 @@ class InputChunk(_message.Message):
     offset: int
     data: bytes
     eof: bool
-    def __init__(self, sandbox_id: _Optional[str] = ..., exec_id: _Optional[str] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., eof: _Optional[bool] = ...) -> None: ...
+    def __init__(self, sandbox_id: _Optional[str] = ..., exec_id: _Optional[str] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., eof: bool = ...) -> None: ...
 
 class InputResponse(_message.Message):
     __slots__ = ("exec_id", "offset", "closed")
@@ -146,7 +145,7 @@ class InputResponse(_message.Message):
     exec_id: str
     offset: int
     closed: bool
-    def __init__(self, exec_id: _Optional[str] = ..., offset: _Optional[int] = ..., closed: _Optional[bool] = ...) -> None: ...
+    def __init__(self, exec_id: _Optional[str] = ..., offset: _Optional[int] = ..., closed: bool = ...) -> None: ...
 
 class ResizeRequest(_message.Message):
     __slots__ = ("sandbox_id", "exec_id", "rows", "cols")
@@ -236,7 +235,7 @@ class UploadRequest(_message.Message):
     user_name: str
     group_id: int
     group_name: str
-    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., destination: _Optional[bytes] = ..., contents_only: _Optional[bool] = ..., name: _Optional[bytes] = ..., user_id: _Optional[int] = ..., user_name: _Optional[str] = ..., group_id: _Optional[int] = ..., group_name: _Optional[str] = ...) -> None: ...
+    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., destination: _Optional[bytes] = ..., contents_only: bool = ..., name: _Optional[bytes] = ..., user_id: _Optional[int] = ..., user_name: _Optional[str] = ..., group_id: _Optional[int] = ..., group_name: _Optional[str] = ...) -> None: ...
 
 class UploadMessage(_message.Message):
     __slots__ = ("request", "chunk")
@@ -256,7 +255,7 @@ class UploadResponse(_message.Message):
     offset: int
     done: bool
     path: bytes
-    def __init__(self, transfer_id: _Optional[str] = ..., offset: _Optional[int] = ..., done: _Optional[bool] = ..., path: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, transfer_id: _Optional[str] = ..., offset: _Optional[int] = ..., done: bool = ..., path: _Optional[bytes] = ...) -> None: ...
 
 class DownloadRequest(_message.Message):
     __slots__ = ("sandbox_id", "transfer_id", "source", "contents_only", "offset")
@@ -270,7 +269,7 @@ class DownloadRequest(_message.Message):
     source: bytes
     contents_only: bool
     offset: int
-    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., source: _Optional[bytes] = ..., contents_only: _Optional[bool] = ..., offset: _Optional[int] = ...) -> None: ...
+    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., source: _Optional[bytes] = ..., contents_only: bool = ..., offset: _Optional[int] = ...) -> None: ...
 
 class TransferChunk(_message.Message):
     __slots__ = ("sandbox_id", "transfer_id", "offset", "data", "eof")
@@ -284,7 +283,7 @@ class TransferChunk(_message.Message):
     offset: int
     data: bytes
     eof: bool
-    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., eof: _Optional[bool] = ...) -> None: ...
+    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., eof: bool = ...) -> None: ...
 
 class MetricsRequest(_message.Message):
     __slots__ = ("sandbox_id",)

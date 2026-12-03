@@ -5,7 +5,7 @@ import warnings
 
 from . import thunder_sandbox_pb2 as thunder__sandbox__pb2
 
-GRPC_GENERATED_VERSION = '1.86.0'
+GRPC_GENERATED_VERSION = '1.66.2'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 
@@ -18,14 +18,14 @@ except ImportError:
 if _version_not_supported:
     raise RuntimeError(
         f'The grpc package installed is at version {GRPC_VERSION},'
-        + ' but the generated code in thunder_sandbox_pb2_grpc.py depends on'
+        + f' but the generated code in thunder_sandbox_pb2_grpc.py depends on'
         + f' grpcio>={GRPC_GENERATED_VERSION}.'
         + f' Please upgrade your grpc module to grpcio>={GRPC_GENERATED_VERSION}'
         + f' or downgrade your generated code using grpcio-tools<={GRPC_VERSION}.'
     )
 
 
-class GuestDaemonStub:
+class GuestDaemonStub(object):
     """One RPC per operation, so each call keeps its own flow control, deadline,
     cancellation and status code.
     """
@@ -88,7 +88,7 @@ class GuestDaemonStub:
                 _registered_method=True)
 
 
-class GuestDaemonServicer:
+class GuestDaemonServicer(object):
     """One RPC per operation, so each call keeps its own flow control, deadline,
     cancellation and status code.
     """
@@ -230,7 +230,7 @@ def add_GuestDaemonServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class GuestDaemon:
+class GuestDaemon(object):
     """One RPC per operation, so each call keeps its own flow control, deadline,
     cancellation and status code.
     """
@@ -506,7 +506,7 @@ class GuestDaemon:
             _registered_method=True)
 
 
-class GatewayStub:
+class GatewayStub(object):
     """A client probes the gateways the API lists and sends a sandbox's calls
     through one with a low total round trip to the sandbox, measured once
     connected:
@@ -535,7 +535,7 @@ class GatewayStub:
                 _registered_method=True)
 
 
-class GatewayServicer:
+class GatewayServicer(object):
     """A client probes the gateways the API lists and sends a sandbox's calls
     through one with a low total round trip to the sandbox, measured once
     connected:
@@ -575,7 +575,7 @@ def add_GatewayServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class Gateway:
+class Gateway(object):
     """A client probes the gateways the API lists and sends a sandbox's calls
     through one with a low total round trip to the sandbox, measured once
     connected:

@@ -17,7 +17,7 @@ try:
     import grpc
 
     from thunder_sandbox.channels import grpc_channel as direct
-    from thunder_sandbox.channels._direct import thunder_sandbox_pb2 as pb
+    from thunder_sandbox.channels._rpc import thunder_sandbox_pb2 as pb
 except ImportError:  # grpcio and protobuf, dependencies of the package
     direct = None  # type: ignore[assignment]
 
