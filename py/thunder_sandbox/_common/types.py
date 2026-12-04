@@ -17,6 +17,9 @@ from .exceptions import InvalidRequestError
 
 class SandboxStatus(str, Enum):
     CREATED = "created"
+    # Created and holding its capacity while the image it was started on
+    # builds; it boots once the image is ready.
+    BUILDING = "building"
     READY = "ready"
     FINISHED = "finished"
     FAILED = "failed"
@@ -31,7 +34,7 @@ class SandboxStatus(str, Enum):
     @property
     def live(self) -> bool:
         """Whether the sandbox still exists and holds its name."""
-        return self in (SandboxStatus.CREATED, SandboxStatus.READY)
+        return self in (SandboxStatus.CREATED, SandboxStatus.BUILDING, SandboxStatus.READY)
 
     @property
     def terminal(self) -> bool:

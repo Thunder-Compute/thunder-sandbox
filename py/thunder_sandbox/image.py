@@ -224,24 +224,6 @@ def _validate_display_name(display_name: str | None) -> None:
 
 
 @dataclass(frozen=True)
-class _ResolvedImage:
-    """A Thunder-managed image, ready for a sandbox start. Internal: Thunder
-    may remove it once no sandbox uses it, so it is never kept or exposed.
-
-    ``workspace_id`` is the workspace the image was resolved in, which lists it.
-    ``vm`` is true for an image built to boot as the whole VM, which only
-    starts VM sandboxes; false for a container image (timing-sensitive
-    sandboxes, which gVisor runs).
-    """
-
-    id: str
-    managed_reference: str
-    managed_digest: str
-    workspace_id: str = MAIN_WORKSPACE_ID
-    vm: bool = False
-
-
-@dataclass(frozen=True)
 class _CanonicalBuildContext:
     archive_path: Path
     archive_bytes: int

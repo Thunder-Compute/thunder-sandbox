@@ -18,7 +18,6 @@ from thunder_sandbox._common.exceptions import (
 )
 from thunder_sandbox._version import __version__
 from thunder_sandbox.channels.spec import IMAGE_COMMAND_ID
-from thunder_sandbox.image import _ResolvedImage
 
 SANDBOX = {
     "id": "sbx-1",
@@ -112,21 +111,53 @@ class CreateTest(_ApiTest):
         self.assertEqual(body["workdir"], "/app")
         self.assertEqual(body["restart"], "to_exit")
 
-    async def test_the_image_is_resolved_for_the_sandbox_and_sent_by_id(self) -> None:
-        resolved = _ResolvedImage("img-1", "ref", "sha256:" + "a" * 64, vm=False)
-        with mock.patch.object(
-            self.client, "_resolve_image", new=mock.AsyncMock(return_value=resolved)
-        ) as resolve:
-            await thunder.Sandbox.create_async(
-                image=thunder.Image.from_registry("python:3.12"),
-                timing_sensitive=True,
-                client=self.client,
-            )
-        assert resolve.await_args is not None
-        self.assertIs(resolve.await_args.kwargs["timing_sensitive"], True)
+    async def test_the_image_is_sent_by_its_source_for_thunder_to_build(self) -> None:
+        self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING"}}]
+        self.sandbox["status"] = "building"
+        sandbox = await thunder.Sandbox.create_async(
+            image=thunder.Image.from_registry("python:3.12"),
+            timing_sensitive=True,
+            client=self.client,
+        )
         body = self.start_body()
-        self.assertEqual(body["image_id"], "img-1")
+        self.assertEqual(body["build"], {"registry": {"reference": "python:3.12"}})
+        self.assertNotIn("image_id", body)
         self.assertIs(body["timing_sensitive"], True)
+        self.assertEqual(sandbox.status, thunder.SandboxStatus.BUILDING)
+        self.assertTrue(sandbox.status.live)
+        # Nothing is built before the start.
+        self.assertEqual([path for _, path, _ in self.requests][0], "/sandboxes/start")
+
+    async def test_a_dockerfile_context_is_uploaded_when_the_start_asks(self) -> None:
+        upload = {
+            "url": "https://storage.example/ctx", "method": "PUT", "headers": {},
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+        self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING", "upload": upload}}]
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            self.client, "_upload_build_context", new=mock.AsyncMock()
+        ) as send:
+            (Path(directory) / "Dockerfile").write_text("FROM scratch\n")
+            await thunder.Sandbox.create_async(
+                image=thunder.Image.from_dockerfile(directory), client=self.client
+            )
+        dockerfile = self.start_body()["build"]["dockerfile"]
+        assert send.await_args is not None
+        context, sent = send.await_args.args
+        self.assertEqual(sent, upload)
+        self.assertEqual(context.archive_bytes, dockerfile["archive_bytes"])
+        # The archive is the SDK's own temporary file, removed after the start.
+        self.assertFalse(context.archive_path.exists())
+
+    async def test_an_api_without_builds_is_refused_and_its_sandbox_stopped(self) -> None:
+        # An API from before builds ignores the field and starts the sandbox
+        # without the image.
+        self.starts = [{"id": "sbx-1"}]
+        with self.assertRaisesRegex(thunder.SandboxFailedError, "cannot start a sandbox from an image"):
+            await thunder.Sandbox.create_async(
+                image=thunder.Image.from_registry("python:3.12"), client=self.client
+            )
+        self.assertIn(("POST", "/sandboxes/sbx-1/stop", None), self.requests)
 
     async def test_a_start_is_retried_while_its_image_is_prepared(self) -> None:
         self.starts = [
@@ -309,6 +340,31 @@ class WaitUntilReadyTest(_ApiTest):
         self.assertIs(sandbox.status, thunder.SandboxStatus.READY)
         waits = [r for r in self.requests if r[1] == "/sandboxes/sbx-1/wait"]
         self.assertEqual(len(waits), 1)
+
+
+    async def test_a_build_is_waited_out_before_booting(self) -> None:
+        self.sandbox["status"] = "building"
+        sandbox = await thunder.Sandbox.from_id_async("sbx-1", client=self.client)
+        building = dict(self.sandbox)
+        ready = dict(self.sandbox, status="ready", entrypoint=["python"], cmd=["serve.py"], restart="no")
+        self.answers[("GET", "/sandboxes/sbx-1")] = [building, building, ready]
+        self.client._wait_endpoint_available = False
+        await sandbox.wait_until_ready_async(timeout_sec=60)
+        self.assertIs(sandbox.status, thunder.SandboxStatus.READY)
+        # The command is worked out once the image is built.
+        self.assertEqual(sandbox.info.cmd, ("serve.py",))
+
+    async def test_a_failed_build_says_why(self) -> None:
+        self.sandbox["status"] = "building"
+        sandbox = await thunder.Sandbox.from_id_async("sbx-1", client=self.client)
+        self.answers[("GET", "/sandboxes/sbx-1")] = [
+            dict(self.sandbox, status="failed", failure_code="sandbox_image_build_failed",
+                 failure="Sandbox image build failed (BUILD_FAILED): docker build failed"),
+        ]
+        self.client._wait_endpoint_available = False
+        with self.assertRaisesRegex(thunder.SandboxFailedError, "docker build failed") as caught:
+            await sandbox.wait_until_ready_async(timeout_sec=60)
+        self.assertEqual(caught.exception.code, "sandbox_image_build_failed")
 
 
 class NetworkPolicyTest(_ApiTest):
