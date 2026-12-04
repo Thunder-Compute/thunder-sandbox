@@ -27,6 +27,13 @@ Three things make a call:
   has passed without progress. Streams resume at their offset; an upload asks
   the sandbox how much it has.
 
+A tunnel (``open_tunnel``, behind ``sandbox.network.connect``) is one TCP
+connection to a port in the sandbox. It outlives its calls too: each
+direction's bytes are numbered and acknowledged, the client keeps what the
+sandbox hasn't acknowledged and resends it on the next call, and a broken
+call is attached again, under the tunnel's ID, for up to
+``TUNNEL_RESUME_GRACE_SEC``.
+
 ``Sandbox`` uses it, and only it, for every sandbox that boots its image as
 the whole VM (VM-root: the API reports ``vm`` without ``timing_sensitive``),
 from before it is ready.
@@ -35,7 +42,9 @@ from before it is ready.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
+import gc
 import io
 import os
 import random
@@ -55,6 +64,7 @@ import grpc.aio
 
 from .._common.exceptions import (
     AuthenticationError,
+    CapacityError,
     ConflictError,
     ConnectionError,
     InvalidRequestError,
@@ -88,7 +98,7 @@ from ._transfer import (
     publish_local,
     write_upload_archive,
 )
-from .channel import SUPPORTED, ExecHandle, ExecutionChannel
+from .channel import SUPPORTED, ExecHandle, ExecutionChannel, TunnelHandle
 from .spec import (
     IMAGE_COMMAND_ID,
     DownloadRequest,
@@ -127,6 +137,16 @@ OVERLOAD_FACTOR = 4.0
 LOAD_FLOOR_BYTES = 64 << 20
 # Bytes per message of an upload or of stdin: well under gRPC's 4 MiB default.
 CHUNK_BYTES = 1 << 20
+# A tunnel's bytes in flight per direction, unacknowledged, at most.
+TUNNEL_WINDOW_BYTES = 4 << 20
+# Bytes per TunnelData sent: small, so an interactive session's keystrokes
+# never queue behind a bulk transfer's megabyte.
+TUNNEL_CHUNK_BYTES = 64 << 10
+# How long an open tunnel keeps retrying to reattach: under the 300 seconds
+# a tunnel waits for a call before it ends.
+TUNNEL_RESUME_GRACE_SEC = 280.0
+# How long ``close`` waits for the sandbox to take the reset.
+TUNNEL_CLOSE_GRACE_SEC = 5.0
 _STATUS_POLL_INITIAL_SEC = 0.1
 _STATUS_POLL_MAX_SEC = 1.0
 
@@ -220,9 +240,15 @@ class _TokenSource:
     one. One set behind Thunder's keeps a token past its expiry, and the call
     it fails renews it (see ``_Retry``)."""
 
-    def __init__(self, client: Client, info: Callable[[], SandboxInfo]) -> None:
+    def __init__(
+        self,
+        client: Client,
+        info: Callable[[], SandboxInfo],
+        fetched: Callable[[], None] | None = None,
+    ) -> None:
         self._client = client
         self._info = info
+        self._fetched = fetched
         self._token: str | None = None
         self._renew_at = 0.0  # time.monotonic()
         self._lock = asyncio.Lock()
@@ -250,6 +276,8 @@ class _TokenSource:
             lifetime = _SKEWED_TOKEN_LIFETIME_SEC
         self._token = token
         self._renew_at = time.monotonic() + lifetime - TOKEN_REFRESH_MARGIN_SEC
+        if self._fetched is not None:
+            self._fetched()
 
 
 # ============================================================ gateways
@@ -306,6 +334,10 @@ async def _close_open_channels() -> None:
     for channel in list(_open_channels):
         with contextlib.suppress(Exception):
             await channel.close(grace=None)
+    # Free channels only garbage refers to, such as a failed call's, whose
+    # exception and frames form a cycle, while the loop still runs: one freed
+    # during interpreter shutdown hangs it, waiting on gRPC's poller thread.
+    gc.collect()
 
 
 def _open(address: str, gateways: _Gateways) -> _Connection:
@@ -387,11 +419,13 @@ class GRPCChannel(ExecutionChannel):
     def __init__(self, client: Client, info: Callable[[], SandboxInfo]) -> None:
         self._client = client
         self._info = info
-        self._tokens = _TokenSource(client, info)
+        self._tokens = _TokenSource(client, info, self._renew_ssh_credential)
         self._connection: _Connection | None = None
         # Dropped connections that calls are still using.
         self._retired: set[_Connection] = set()
         self._connect_lock = asyncio.Lock()
+        self._tunnels: weakref.WeakSet[_GRPCTunnel] = weakref.WeakSet()
+        self._ssh_renewal: asyncio.Task[None] | None = None
 
     @property
     def _sandbox_id(self) -> str:
@@ -476,6 +510,20 @@ class GRPCChannel(ExecutionChannel):
             )
         self._watch(chosen.connection)
         return chosen.connection
+
+    def _renew_ssh_credential(self) -> None:
+        """Keep the SSH certificate that ``ssh_command`` names valid while this
+        sandbox is in use: checked whenever the token is renewed, and minted
+        again only when it is close to expiring. In the background, so it
+        never slows or fails the call that renewed the token."""
+        if self._ssh_renewal is not None and not self._ssh_renewal.done():
+            return
+        self._ssh_renewal = asyncio.ensure_future(self._ensure_ssh_credential())
+
+    async def _ensure_ssh_credential(self) -> None:
+        # Best effort: without it only ssh_command fails, and says why.
+        with contextlib.suppress(Exception):
+            await self._client._credentials_for(self._info().workspace_id).ensure(self._client)
 
     def _watch(self, connection: _Connection) -> None:
         """Choose again once the gateway lets ``connection`` go: one shutting
@@ -745,7 +793,20 @@ class GRPCChannel(ExecutionChannel):
         except ThunderError:
             pass
 
+    # ------------------------------------------------------------ tunnels
+
+    async def open_tunnel(self, port: int) -> TunnelHandle:
+        tunnel = _GRPCTunnel(self, port)
+        self._tunnels.add(tunnel)
+        await tunnel.open()
+        return tunnel
+
     async def close(self) -> None:
+        await asyncio.gather(*(tunnel.close() for tunnel in list(self._tunnels)))
+        if self._ssh_renewal is not None:
+            self._ssh_renewal.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._ssh_renewal
         async with self._connect_lock:
             connections = [*self._retired, *([self._connection] if self._connection else [])]
             self._connection = None
@@ -762,16 +823,22 @@ class GRPCChannel(ExecutionChannel):
 
 class _Retry:
     """Retry policy for one call: transport failures are retried with backoff
-    until ``RETRY_GRACE_SEC`` passes without progress, recovering the gateway
+    until ``grace_sec`` (``RETRY_GRACE_SEC``) passes without progress, recovering the gateway
     each time; ``UNAUTHENTICATED`` renews the token once. ``resumable`` codes
     are retried too (an upload's OUT_OF_RANGE, a download's ABORTED)."""
 
     def __init__(
-        self, channel: GRPCChannel, what: str, *, resumable: frozenset[grpc.StatusCode] = frozenset()
+        self,
+        channel: GRPCChannel,
+        what: str,
+        *,
+        resumable: frozenset[grpc.StatusCode] = frozenset(),
+        grace_sec: float = RETRY_GRACE_SEC,
     ) -> None:
         self._channel = channel
         self._what = what
         self._resumable = resumable
+        self._grace_sec = grace_sec
         self.progressed()
 
     def progressed(self) -> None:
@@ -794,14 +861,415 @@ class _Retry:
         now = time.monotonic()
         if self._since is None:
             self._since = now
-        if now - self._since >= RETRY_GRACE_SEC:
+        if now - self._since >= self._grace_sec:
             detail = exc.details() if isinstance(exc, grpc.aio.AioRpcError) else str(exc)
             raise ConnectionError(
-                f"{self._what}: the sandbox was unreachable for {RETRY_GRACE_SEC:.0f} seconds: {detail}"
+                f"{self._what}: the sandbox was unreachable for {self._grace_sec:.0f} seconds: {detail}"
             ) from exc
         await self._channel._recover()
         await asyncio.sleep(self._delay + random.uniform(0.0, self._delay * 0.2))
         self._delay = min(_RETRY_MAX_DELAY_SEC, self._delay * 2.0)
+
+
+# ============================================================ tunnels
+
+
+def _predates_tunnels(exc: BaseException) -> bool:
+    """Whether a sandbox refused opening a tunnel as one from before tunnels
+    does: it reads the request as an older one without a port
+    (INVALID_ARGUMENT), or has no such call (UNIMPLEMENTED). A current sandbox
+    refuses no request the SDK makes."""
+    return isinstance(exc, grpc.aio.AioRpcError) and exc.code() in (
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.UNIMPLEMENTED,
+    )
+
+
+def _too_many_tunnels(exc: BaseException) -> bool:
+    """Whether a sandbox refused a new tunnel because it has 256 open
+    (RESOURCE_EXHAUSTED, which a call to an open tunnel never gets)."""
+    return isinstance(exc, grpc.aio.AioRpcError) and exc.code() is grpc.StatusCode.RESOURCE_EXHAUSTED
+
+
+_RESET_NAMES = {number: name for name, number in pb.TunnelReset.Code.items()}
+_RESET_MEANINGS = {
+    pb.TunnelReset.PORT_REFUSED: "nothing accepted a connection to the port",
+    pb.TunnelReset.CLOSED: "the sandbox closed the tunnel",
+    pb.TunnelReset.CONNECTION_FAILED: "the sandbox's connection to the port failed",
+    pb.TunnelReset.LOST: "the sandbox lost the tunnel",
+}
+
+
+def _segment(**field: Any) -> pb.TunnelMessage:
+    return pb.TunnelMessage(segment=pb.TunnelSegment(**field))
+
+
+class _GRPCTunnel(TunnelHandle):
+    """A tunnel over Tunnel calls (see the proto's "tunnels"). A task,
+    ``_run``, keeps one call attached at a time and attaches again after a
+    transport failure; reads and writes only touch the buffers here, so a
+    broken call is never seen by the caller.
+
+    Out: ``_out`` holds what was written and the sandbox hasn't acknowledged,
+    from offset ``_out_start``; each call resends it from there. In:
+    ``_chunks`` holds what arrived and wasn't read, up to offset ``_arrived``.
+    Reading moves ``_taken``, which is acknowledged, and only that makes the
+    sandbox send more: a caller that stops reading stops the sandbox's
+    side."""
+
+    def __init__(self, channel: GRPCChannel, port: int) -> None:
+        self._channel = channel
+        self._port = port
+        self._id = uuid.uuid4().hex
+        self._what = f"tunnel to port {port} of sandbox {channel._sandbox_id}"
+        self._out = bytearray()
+        self._out_start = 0
+        self._eof_written = False
+        self._eof_acked = False
+        self._chunks: collections.deque[bytes] = collections.deque()
+        self._arrived = 0
+        self._taken = 0
+        self._eof = False
+        self._eof_taken = False
+        self._ack_due = False
+        self._reset: int | None = None  # the sandbox's TunnelReset.Code
+        self._closing = False  # close() wants a reset sent
+        self._closed_here = False  # close() was called
+        self._opened = False  # a call has attached
+        self._attached = False  # a call is attached now
+        self._done = False
+        self._error: BaseException | None = None
+        self._changed = asyncio.Event()
+        self._read_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._retry = _Retry(channel, self._what)
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def id(self) -> str:
+        return self._id
+
+    @property
+    def closed(self) -> bool:
+        return self._done
+
+    # ------------------------------------------------------------ state
+
+    def _notify(self) -> None:
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    async def _until(self, ready: Callable[[], bool]) -> None:
+        while not ready():
+            await self._changed.wait()
+
+    def _finish(self, error: BaseException | None) -> None:
+        if not self._done:
+            self._done, self._error = True, error
+            self._out.clear()
+            self._notify()
+
+    def _lost(self, why: str) -> ConnectionError:
+        return ConnectionError(f"{self._what}: {why}")
+
+    def _reset_error(self, code: int) -> ConnectionError:
+        """The error for a reset from the sandbox: its code's name is the
+        error's ``code``."""
+        name = _RESET_NAMES.get(code, "CODE_UNSPECIFIED")
+        why = _RESET_MEANINGS.get(code, "reset by the sandbox")
+        return ConnectionError(f"{self._what}: {why}", code=name)
+
+    # ------------------------------------------------------------ caller's side
+
+    async def open(self) -> None:
+        """Start the tunnel and wait for its first call to attach."""
+        self._task = asyncio.ensure_future(self._run())
+        try:
+            await self._until(lambda: self._opened or self._done)
+        except BaseException:
+            await self._stop()
+            raise
+        if not self._opened:
+            raise self._error or self._lost("the tunnel ended before it opened")
+
+    async def read(self) -> bytes:
+        async with self._read_lock:
+            await self._until(lambda: bool(self._chunks) or self._eof or self._done)
+            if self._closed_here:
+                raise ValueError("I/O on a closed tunnel")
+            if self._chunks:
+                chunk = self._chunks.popleft()
+                self._taken += len(chunk)
+                self._ack_due = True
+                self._notify()
+                return chunk
+            if self._eof:
+                if not self._eof_taken:
+                    self._eof_taken = self._ack_due = True
+                    self._notify()
+                return b""
+            raise self._error or self._lost("the tunnel has ended")
+
+    def _check_writable(self) -> None:
+        if self._closed_here:
+            raise ValueError("I/O on a closed tunnel")
+        if self._eof_written:
+            raise ValueError("write after write_eof")
+        if self._done:
+            raise self._error or self._lost("the tunnel has ended")
+
+    async def write(self, data: bytes) -> None:
+        view = memoryview(data).cast("B")
+        async with self._write_lock:
+            self._check_writable()
+            while view:
+                await self._until(lambda: self._done or len(self._out) < TUNNEL_WINDOW_BYTES)
+                self._check_writable()
+                room = TUNNEL_WINDOW_BYTES - len(self._out)
+                self._out += view[:room]
+                view = view[room:]
+                self._notify()
+
+    async def write_eof(self) -> None:
+        async with self._write_lock:
+            if self._eof_written and not self._closed_here:
+                return
+            self._check_writable()
+            self._eof_written = True
+            self._notify()
+
+    async def wait_closed(self) -> None:
+        await self._until(lambda: self._done)
+        if self._error is not None and not self._closed_here:
+            raise self._error
+
+    async def close(self) -> None:
+        self._closed_here = True
+        self._chunks.clear()
+        if not self._done:
+            self._closing = True
+            self._notify()
+            # The reset ends the sandbox's connection at once, rather than
+            # when the tunnel has waited out its detach timeout.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + TUNNEL_CLOSE_GRACE_SEC
+            if self._attached and self._task is not None:
+                await asyncio.wait({self._task}, timeout=TUNNEL_CLOSE_GRACE_SEC)
+            # Done here means the call carried the reset and ended OK.
+            reset_sent = self._done
+            await self._stop()
+            remaining = deadline - loop.time()
+            if not reset_sent and self._opened and remaining > 0:
+                # Between calls, or the call broke: attach once more to send it.
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._reset_detached(), remaining)
+            self._finish(None)
+        self._notify()
+
+    async def _stop(self) -> None:
+        task = self._task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+
+    # ------------------------------------------------------------ calls
+
+    async def _run(self) -> None:
+        try:
+            while True:
+                try:
+                    async with self._channel._using() as (connection, metadata):
+                        call = connection.sandbox.Tunnel(metadata=metadata)
+                        try:
+                            await self._carry(call)
+                        finally:
+                            self._attached = False
+                            call.cancel()
+                    # The call ended OK: the tunnel has ended.
+                    self._finish(self._ending())
+                    return
+                except (grpc.aio.AioRpcError, _GatewayUnavailable) as exc:
+                    if self._closing:
+                        return  # close() sends the reset on a call of its own.
+                    if self._ended_while_detached(exc):
+                        self._finish(None)
+                        return
+                    if not self._opened and _predates_tunnels(exc):
+                        raise UnsupportedFeatureError(
+                            f"{self._what}: this sandbox was created before tunnels; "
+                            "a new sandbox supports them",
+                            code=exc.code().name,
+                        ) from exc
+                    if not self._opened and _too_many_tunnels(exc):
+                        raise CapacityError(
+                            f"{self._what}: the sandbox has too many tunnels open: {exc.details()}",
+                            code=exc.code().name,
+                        ) from exc
+                    await self._retry.failed(exc)
+        except asyncio.CancelledError:
+            self._finish(None if self._closing else self._lost("the tunnel was closed"))
+            raise
+        except Exception as exc:  # noqa: BLE001 - the caller's next read or write raises it
+            self._finish(exc)
+
+    def _ending(self) -> BaseException | None:
+        """Why the tunnel ended, when its call ended OK."""
+        if self._closing or (self._eof_taken and self._eof_acked):
+            return None
+        if self._reset is not None:
+            return self._reset_error(self._reset)
+        return self._lost("the tunnel ended without both sides closing")
+
+    def _ended_while_detached(self, exc: BaseException) -> bool:
+        """Whether a failed attach means the tunnel is over: done if every
+        byte both ways was delivered, else raise ``ConnectionError``."""
+        if not self._opened or not isinstance(exc, grpc.aio.AioRpcError):
+            return False
+        code = exc.code()
+        if code is grpc.StatusCode.NOT_FOUND:
+            if self._eof_taken and self._eof_acked:
+                return True
+            if self._reset is not None:
+                # The reset ended it, and the call carrying it broke first.
+                raise self._reset_error(self._reset) from exc
+            raise self._lost(f"the sandbox no longer has the tunnel: {exc.details()}") from exc
+        if code is grpc.StatusCode.ABORTED:
+            raise self._lost("another connection took the tunnel over") from exc
+        return False
+
+    def _request(self) -> pb.TunnelMessage:
+        return pb.TunnelMessage(request=pb.TunnelRequest(
+            sandbox_id=self._channel._sandbox_id,
+            tunnel_id=self._id,
+            port=self._port,
+            received=self._taken,
+        ))
+
+    async def _carry(self, call: Any) -> None:
+        """Attach ``call``, then send and take segments until it ends."""
+        await call.write(self._request())
+        first = await call.read()
+        if first is grpc.aio.EOF:
+            return
+        if (
+            not self._opened
+            and first.WhichOneof("msg") == "reset"
+            and first.reset.code == pb.TunnelReset.PORT_REFUSED
+        ):
+            raise self._reset_error(first.reset.code)
+        if first.WhichOneof("msg") != "ack":
+            raise SandboxFailedError(f"{self._what}: the sandbox's first segment was not an ack")
+        if first.ack.offset < self._out_start or (self._eof_acked and not first.ack.eof):
+            # The sandbox acknowledges less than it did: it restarted, and
+            # this is a new connection under the old ID. End that one too.
+            with contextlib.suppress(grpc.aio.AioRpcError, asyncio.InvalidStateError):
+                await call.write(_segment(reset=pb.TunnelReset(code=pb.TunnelReset.LOST)))
+                await call.done_writing()
+            raise self._lost("the sandbox lost the tunnel")
+        if self._opened:
+            self._retry.progressed()
+        else:
+            self._opened = True
+            self._retry = _Retry(self._channel, self._what, grace_sec=TUNNEL_RESUME_GRACE_SEC)
+        self._attached = True
+        # An ack lost with the last call is sent again.
+        self._ack_due = True
+        self._take(first)
+        sender = asyncio.ensure_future(self._send(call))
+        try:
+            while True:
+                segment = await call.read()
+                if segment is grpc.aio.EOF:
+                    return
+                self._take(segment)
+        finally:
+            sender.cancel()
+            await asyncio.wait({sender})
+            if not sender.cancelled() and sender.exception() is not None:
+                raise sender.exception()  # type: ignore[misc]
+
+    async def _reset_detached(self) -> None:
+        """Attach once more, only to send the reset ``close`` owes the
+        sandbox, and wait for the call to end."""
+        async with self._channel._using() as (connection, metadata):
+            call = connection.sandbox.Tunnel(metadata=metadata)
+            try:
+                await call.write(self._request())
+                await call.write(_segment(reset=pb.TunnelReset(code=pb.TunnelReset.CLOSED)))
+                await call.done_writing()
+                while await call.read() is not grpc.aio.EOF:
+                    pass
+            finally:
+                call.cancel()
+
+    def _take(self, segment: pb.TunnelSegment) -> None:
+        kind = segment.WhichOneof("msg")
+        if kind == "data":
+            data = segment.data
+            end = data.offset + len(data.data)
+            if data.offset > self._arrived:
+                raise SandboxFailedError(
+                    f"{self._what}: the sandbox sent offset {data.offset} after {self._arrived} bytes"
+                )
+            if end > self._arrived:
+                if self._eof:
+                    raise SandboxFailedError(f"{self._what}: the sandbox sent data past its end")
+                self._chunks.append(data.data[self._arrived - data.offset:])
+                self._arrived = end
+            else:
+                # A resend of what arrived: acknowledged again, in case the
+                # ack was lost.
+                self._ack_due = True
+            if data.eof:
+                if end != self._arrived:
+                    raise SandboxFailedError(f"{self._what}: the sandbox ended its stream twice")
+                self._eof = True
+        elif kind == "ack":
+            ack = segment.ack
+            if ack.offset > self._out_start:
+                dropped = min(ack.offset - self._out_start, len(self._out))
+                del self._out[:dropped]
+                self._out_start += dropped
+            if ack.eof:
+                self._eof_acked = True
+        elif kind == "reset":
+            self._reset = segment.reset.code
+        self._notify()
+
+    async def _send(self, call: Any) -> None:
+        """Send what the call owes the sandbox: acks of what was read, the
+        unacknowledged bytes and eof, or the reset ``close`` asked for."""
+        sent = self._out_start
+        eof_sent = False
+
+        def ready() -> bool:
+            return (
+                self._closing
+                or self._ack_due
+                or max(sent, self._out_start) < self._out_start + len(self._out)
+                or (self._eof_written and not eof_sent and not self._eof_acked)
+            )
+
+        try:
+            while True:
+                await self._until(ready)
+                if self._closing:
+                    await call.write(_segment(reset=pb.TunnelReset(code=pb.TunnelReset.CLOSED)))
+                    await call.done_writing()
+                    return
+                if self._ack_due:
+                    self._ack_due = False
+                    await call.write(_segment(ack=pb.TunnelAck(offset=self._taken, eof=self._eof_taken)))
+                    continue
+                sent = max(sent, self._out_start)
+                start = sent - self._out_start
+                chunk = bytes(self._out[start:start + TUNNEL_CHUNK_BYTES])
+                end = sent + len(chunk)
+                eof = self._eof_written and end == self._out_start + len(self._out)
+                await call.write(_segment(data=pb.TunnelData(offset=sent, data=chunk, eof=eof)))
+                sent, eof_sent = end, eof_sent or eof
+        except (grpc.aio.AioRpcError, asyncio.InvalidStateError):
+            return  # The call ended; reading it says how.
 
 
 # ============================================================ handle

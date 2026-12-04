@@ -56,6 +56,10 @@ service GuestDaemon {
   rpc Download(DownloadRequest) returns (stream TransferChunk);
   // The sandbox's resource use, as its own kernel sees it, now. Read-only.
   rpc Metrics(MetricsRequest) returns (MetricsResponse);
+  // A byte stream to a TCP port in the sandbox, which outlives the call:
+  // the TunnelRequest first, then TunnelSegments both ways. Calling again
+  // with the same tunnel_id resumes the same stream where it left off.
+  rpc Tunnel(stream TunnelMessage) returns (stream TunnelSegment);
 }
 
 // A client probes the gateways the API lists and sends a sandbox's calls
@@ -500,4 +504,98 @@ message GpuMetrics {
   double utilization_percent = 2;
   uint64 memory_used_bytes = 3;
   uint64 memory_total_bytes = 4;
+}
+
+// ============================================================ tunnels
+//
+// A tunnel carries one TCP connection to a port in the sandbox, and lasts
+// longer than any one call: a call that breaks leaves it open, and the next
+// call with the same tunnel_id picks it up. Each direction is a byte stream
+// numbered from 0. A side sends TunnelData from its peer's acknowledged
+// offset on, and acknowledges what it has taken with a cumulative TunnelAck,
+// one for each TunnelData it takes (several may be coalesced into one). So
+// after a call breaks, the next resends what was not yet acknowledged, and
+// each side drops bytes it already has: every byte arrives once, in order.
+//
+// Each direction holds at most 4 MiB that its receiver hasn't acknowledged;
+// a sender stops there until acks arrive.
+//
+// The first segment of every call from the sandbox is a TunnelAck of what it
+// has taken. One below an ack it sent before means the tunnel was lost, and
+// the client gives up on it. The one exception: a new tunnel whose port
+// can't be connected to within 10 seconds gets a TunnelReset with code
+// PORT_REFUSED in its place, and the call ends OK.
+//
+// A tunnel ends when both directions have sent eof and had it acknowledged
+// (the call ends OK), on a TunnelReset from either side, when its connection
+// fails (output already read is delivered first, then a reset with code
+// CONNECTION_FAILED), or when no call has been attached for 300 seconds. A
+// newer call for the same tunnel ends the older one with ABORTED. A call
+// fails NOT_FOUND for a tunnel that has ended, or for a new tunnel_id whose
+// request has `received` above 0; and RESOURCE_EXHAUSTED when the sandbox
+// already has 256 tunnels open.
+
+message TunnelRequest {
+  string sandbox_id = 1;
+  // Chosen by the client. A new ID opens a new connection; a known one
+  // resumes its tunnel.
+  string tunnel_id = 2;
+  // The TCP port in the sandbox, 1 to 65535. A resumed tunnel must name the
+  // port it was opened with.
+  uint32 port = 3;
+  // How much of the tunnel's output the client has taken: the sandbox sends
+  // from here on. 0 for a new tunnel.
+  uint64 received = 4;
+}
+
+message TunnelMessage {
+  oneof msg {
+    TunnelRequest request = 1;
+    TunnelSegment segment = 2;
+  }
+}
+
+message TunnelSegment {
+  oneof msg {
+    TunnelData data = 1;
+    TunnelAck ack = 2;
+    TunnelReset reset = 3;
+  }
+}
+
+message TunnelData {
+  // Where data starts in its direction's stream.
+  uint64 offset = 1;
+  // At most 1 MiB. Empty only with eof.
+  bytes data = 2;
+  // Nothing follows in this direction: a half-close.
+  bool eof = 3;
+}
+
+message TunnelAck {
+  // Every byte before offset has been taken.
+  uint64 offset = 1;
+  // The eof was taken too.
+  bool eof = 2;
+}
+
+// Why a side ended the tunnel.
+message TunnelReset {
+  enum Code {
+    // Never sent; a receiver reads it as a reset for no stated reason.
+    CODE_UNSPECIFIED = 0;
+    // From the sandbox: nothing accepted a connection to the port within 10
+    // seconds. Only ever the first segment of a new tunnel's call.
+    PORT_REFUSED = 1;
+    // The sender closed the tunnel on purpose, such as the client's close().
+    CLOSED = 2;
+    // From the sandbox: its connection to the port failed or was reset,
+    // after output already read was delivered.
+    CONNECTION_FAILED = 3;
+    // From the client: the sandbox acknowledged less than it had before, so
+    // it lost the tunnel (it restarted), and this call is a new connection
+    // under the old ID.
+    LOST = 4;
+  }
+  Code code = 1;
 }

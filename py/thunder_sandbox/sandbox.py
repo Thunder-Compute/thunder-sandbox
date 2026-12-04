@@ -328,7 +328,9 @@ class Sandbox:
         """Awaitable form of ``from_id``."""
         resolved_client = client or Client.default()
         response = await resolved_client._request("GET", f"/sandboxes/{_path_segment(sandbox_id)}")
-        return Sandbox(resolved_client, _info_from_response(resolved_client.config.paths, response))
+        return await _with_ssh_credential(
+            Sandbox(resolved_client, _info_from_response(resolved_client.config.paths, response))
+        )
 
     @staticmethod
     def from_id(sandbox_id: str, *, client: Client | None = None) -> Sandbox:
@@ -355,7 +357,7 @@ class Sandbox:
             raise ConflictError(
                 f"{len(matches)} live sandboxes are named {name!r}; address one by ID"
             )
-        return Sandbox(resolved_client, matches[0])
+        return await _with_ssh_credential(Sandbox(resolved_client, matches[0]))
 
     @staticmethod
     def from_name(
@@ -1690,6 +1692,20 @@ def _restart_policy(value: object) -> RestartPolicy | None:
         return RestartPolicy(str(value))
     except ValueError:
         return None
+
+
+async def _with_ssh_credential(sandbox: Sandbox) -> Sandbox:
+    """``sandbox``, once the SSH credential ``ssh_command`` names is cached on
+    this machine. The SSH channels cache it when they first connect; a VM
+    sandbox's channel never uses it, so it is cached here, minted only if
+    the cached one is missing or expired. Best effort: without it only
+    ``ssh_command`` fails, and says why."""
+    info = sandbox.info
+    if info.vm and not info.timing_sensitive:
+        with suppress(ThunderError, OSError):
+            client = sandbox._client
+            await client._credentials_for(info.workspace_id).ensure(client)
+    return sandbox
 
 
 def _ssh_from_response(

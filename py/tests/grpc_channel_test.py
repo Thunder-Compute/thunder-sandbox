@@ -173,6 +173,22 @@ class TokenTest(unittest.IsolatedAsyncioTestCase):
                 kept = await self.lifetime(expires_in)
                 self.assertEqual(kept, direct._SKEWED_TOKEN_LIFETIME_SEC - direct.TOKEN_REFRESH_MARGIN_SEC)
 
+    async def test_fetching_a_token_checks_the_ssh_certificate(self) -> None:
+        # ssh_command's certificate stays valid while the sandbox is in use.
+        assert direct is not None
+        client = mock.Mock()
+        client._request = mock.AsyncMock(return_value={
+            "token": "t", "expiresAt": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(),
+        })
+        store = client._credentials_for.return_value
+        store.ensure = mock.AsyncMock()
+        channel = direct.GRPCChannel(client, lambda: mock.Mock(id="sbx-1", workspace_id="w"))
+        await channel._tokens.get()
+        assert channel._ssh_renewal is not None
+        await channel._ssh_renewal
+        client._credentials_for.assert_called_once_with("w")
+        store.ensure.assert_awaited_once_with(client)
+
 
 def rpc_error(code: Any) -> Any:
     assert direct is not None

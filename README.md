@@ -229,6 +229,23 @@ sandbox.network.update_policy()      # open again
 Thunder stores the policy normalized (lowercased, deduplicated and sorted), so
 `sandbox.network.policy` can differ from what was passed.
 
+### Connecting to a port
+
+`sandbox.network.connect(port)` opens a TCP connection to a port in the
+sandbox through Thunder, without exposing the port:
+
+```python
+with sandbox.network.connect(8080) as tunnel:
+    tunnel.write(b"GET / HTTP/1.0\r\n\r\n")
+    tunnel.write_eof()
+    print(tunnel.read())
+```
+
+The connection rides out network failures between your machine and the
+sandbox for up to about four and a half minutes, delivering every byte once
+and in order; after that, reads and writes raise `ConnectionError`. Only
+sandboxes that boot their image as a VM support it.
+
 ## Workspaces
 
 Workspaces divide an organization's sandboxes and images. Calls that create,

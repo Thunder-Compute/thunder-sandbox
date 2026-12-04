@@ -153,6 +153,50 @@ class ExecHandle(abc.ABC):
         """
 
 
+# ============================================================ tunnel
+
+
+class TunnelHandle(abc.ABC):
+    """One TCP connection to a port in the sandbox, carried by the channel.
+
+    Every byte written arrives once and in order, and so does every byte
+    read, across any number of broken and resumed calls underneath. Methods
+    raise ``ConnectionError`` once the tunnel is lost, and ``ValueError``
+    once ``close`` was called. One reader and one writer at a time."""
+
+    @property
+    @abc.abstractmethod
+    def id(self) -> str: ...
+
+    @property
+    @abc.abstractmethod
+    def closed(self) -> bool:
+        """Whether the tunnel has ended, for any reason."""
+
+    @abc.abstractmethod
+    async def read(self) -> bytes:
+        """The next bytes from the sandbox, as soon as some arrive; empty
+        once the sandbox's side has half-closed and everything before was
+        read. Taking bytes is what makes room for more."""
+
+    @abc.abstractmethod
+    async def write(self, data: bytes) -> None:
+        """Queue ``data`` for the sandbox, waiting while 4 MiB written
+        earlier is still unacknowledged."""
+
+    @abc.abstractmethod
+    async def write_eof(self) -> None:
+        """Half-close: nothing more will be written."""
+
+    @abc.abstractmethod
+    async def close(self) -> None:
+        """Reset the connection, unless the tunnel already ended."""
+
+    @abc.abstractmethod
+    async def wait_closed(self) -> None:
+        """Wait until the tunnel ends: ``ConnectionError`` if it was lost."""
+
+
 # ============================================================ channel
 
 
@@ -211,6 +255,12 @@ class ExecutionChannel(abc.ABC):
         """A sample of the sandbox's resource use. Only the gRPC channel
         reports it; other channels raise ``UnsupportedFeatureError``."""
         raise UnsupportedFeatureError(f"a sandbox on the {self.name} channel doesn't report metrics")
+
+    async def open_tunnel(self, port: int) -> TunnelHandle:
+        """A new tunnel to TCP ``port`` in the sandbox, once it is connected.
+        Only the gRPC channel opens tunnels; other channels raise
+        ``UnsupportedFeatureError``."""
+        raise UnsupportedFeatureError(f"a sandbox on the {self.name} channel can't open tunnels")
 
     @abc.abstractmethod
     async def after_network_policy_change(self) -> None:

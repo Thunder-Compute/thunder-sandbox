@@ -368,3 +368,69 @@ class GpuMetrics(_message.Message):
     memory_used_bytes: int
     memory_total_bytes: int
     def __init__(self, index: _Optional[int] = ..., utilization_percent: _Optional[float] = ..., memory_used_bytes: _Optional[int] = ..., memory_total_bytes: _Optional[int] = ...) -> None: ...
+
+class TunnelRequest(_message.Message):
+    __slots__ = ("sandbox_id", "tunnel_id", "port", "received")
+    SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    TUNNEL_ID_FIELD_NUMBER: _ClassVar[int]
+    PORT_FIELD_NUMBER: _ClassVar[int]
+    RECEIVED_FIELD_NUMBER: _ClassVar[int]
+    sandbox_id: str
+    tunnel_id: str
+    port: int
+    received: int
+    def __init__(self, sandbox_id: _Optional[str] = ..., tunnel_id: _Optional[str] = ..., port: _Optional[int] = ..., received: _Optional[int] = ...) -> None: ...
+
+class TunnelMessage(_message.Message):
+    __slots__ = ("request", "segment")
+    REQUEST_FIELD_NUMBER: _ClassVar[int]
+    SEGMENT_FIELD_NUMBER: _ClassVar[int]
+    request: TunnelRequest
+    segment: TunnelSegment
+    def __init__(self, request: _Optional[_Union[TunnelRequest, _Mapping]] = ..., segment: _Optional[_Union[TunnelSegment, _Mapping]] = ...) -> None: ...
+
+class TunnelSegment(_message.Message):
+    __slots__ = ("data", "ack", "reset")
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    ACK_FIELD_NUMBER: _ClassVar[int]
+    RESET_FIELD_NUMBER: _ClassVar[int]
+    data: TunnelData
+    ack: TunnelAck
+    reset: TunnelReset
+    def __init__(self, data: _Optional[_Union[TunnelData, _Mapping]] = ..., ack: _Optional[_Union[TunnelAck, _Mapping]] = ..., reset: _Optional[_Union[TunnelReset, _Mapping]] = ...) -> None: ...
+
+class TunnelData(_message.Message):
+    __slots__ = ("offset", "data", "eof")
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    EOF_FIELD_NUMBER: _ClassVar[int]
+    offset: int
+    data: bytes
+    eof: bool
+    def __init__(self, offset: _Optional[int] = ..., data: _Optional[bytes] = ..., eof: bool = ...) -> None: ...
+
+class TunnelAck(_message.Message):
+    __slots__ = ("offset", "eof")
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    EOF_FIELD_NUMBER: _ClassVar[int]
+    offset: int
+    eof: bool
+    def __init__(self, offset: _Optional[int] = ..., eof: bool = ...) -> None: ...
+
+class TunnelReset(_message.Message):
+    __slots__ = ("code",)
+    class Code(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+        __slots__ = ()
+        CODE_UNSPECIFIED: _ClassVar[TunnelReset.Code]
+        PORT_REFUSED: _ClassVar[TunnelReset.Code]
+        CLOSED: _ClassVar[TunnelReset.Code]
+        CONNECTION_FAILED: _ClassVar[TunnelReset.Code]
+        LOST: _ClassVar[TunnelReset.Code]
+    CODE_UNSPECIFIED: TunnelReset.Code
+    PORT_REFUSED: TunnelReset.Code
+    CLOSED: TunnelReset.Code
+    CONNECTION_FAILED: TunnelReset.Code
+    LOST: TunnelReset.Code
+    CODE_FIELD_NUMBER: _ClassVar[int]
+    code: TunnelReset.Code
+    def __init__(self, code: _Optional[_Union[TunnelReset.Code, str]] = ...) -> None: ...

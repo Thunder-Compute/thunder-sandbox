@@ -76,6 +76,10 @@ class _ApiTest(unittest.IsolatedAsyncioTestCase):
             return self.sandbox
         if path == "/sandboxes/sbx-1/stop":
             return {}
+        if path == "/sandboxes/ssh-certificate":
+            # Minted for a VM sandbox's ssh_command, best effort: refused here,
+            # as an API without SSH would.
+            raise thunder.UnsupportedFeatureError("no SSH certificates in these tests")
         raise AssertionError(f"unexpected request {method} {path}")
 
     def start_body(self) -> dict[str, Any]:

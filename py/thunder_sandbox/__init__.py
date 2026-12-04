@@ -40,7 +40,7 @@ from .client import Client
 from .filesystem import Filesystem
 from .channels.spec import ExecState, ExitReason
 from .image import Image
-from .network import Network
+from .network import Network, Tunnel
 from .process import ImageCommand, Process, StreamReader, StreamWriter
 from .sandbox import Sandbox
 from ._version import __version__
@@ -52,6 +52,6 @@ __all__ = [
     "NotFoundError", "Pricing", "Process", "RateLimitError", "Resources", "RestartPolicy",
     "RetryableError", "Sandbox", "SandboxError", "SandboxFailedError", "SandboxInfo",
     "SandboxStatus", "SandboxTimeoutError", "ServiceUnavailableError", "SSHConnection",
-    "SSHProxyJump", "StreamReader", "StreamWriter", "ThunderError", "ThunderPaths",
+    "SSHProxyJump", "StreamReader", "StreamWriter", "ThunderError", "ThunderPaths", "Tunnel",
     "UnsupportedFeatureError", "Workspace", "__version__",
 ]

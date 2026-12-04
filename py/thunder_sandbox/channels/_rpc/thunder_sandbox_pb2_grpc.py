@@ -86,6 +86,11 @@ class GuestDaemonStub(object):
                 request_serializer=thunder__sandbox__pb2.MetricsRequest.SerializeToString,
                 response_deserializer=thunder__sandbox__pb2.MetricsResponse.FromString,
                 _registered_method=True)
+        self.Tunnel = channel.stream_stream(
+                '/thunder.sandbox.v1.GuestDaemon/Tunnel',
+                request_serializer=thunder__sandbox__pb2.TunnelMessage.SerializeToString,
+                response_deserializer=thunder__sandbox__pb2.TunnelSegment.FromString,
+                _registered_method=True)
 
 
 class GuestDaemonServicer(object):
@@ -169,6 +174,15 @@ class GuestDaemonServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Tunnel(self, request_iterator, context):
+        """A byte stream to a TCP port in the sandbox, which outlives the call:
+        the TunnelRequest first, then TunnelSegments both ways. Calling again
+        with the same tunnel_id resumes the same stream where it left off.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_GuestDaemonServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -221,6 +235,11 @@ def add_GuestDaemonServicer_to_server(servicer, server):
                     servicer.Metrics,
                     request_deserializer=thunder__sandbox__pb2.MetricsRequest.FromString,
                     response_serializer=thunder__sandbox__pb2.MetricsResponse.SerializeToString,
+            ),
+            'Tunnel': grpc.stream_stream_rpc_method_handler(
+                    servicer.Tunnel,
+                    request_deserializer=thunder__sandbox__pb2.TunnelMessage.FromString,
+                    response_serializer=thunder__sandbox__pb2.TunnelSegment.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -495,6 +514,33 @@ class GuestDaemon(object):
             '/thunder.sandbox.v1.GuestDaemon/Metrics',
             thunder__sandbox__pb2.MetricsRequest.SerializeToString,
             thunder__sandbox__pb2.MetricsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Tunnel(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_stream(
+            request_iterator,
+            target,
+            '/thunder.sandbox.v1.GuestDaemon/Tunnel',
+            thunder__sandbox__pb2.TunnelMessage.SerializeToString,
+            thunder__sandbox__pb2.TunnelSegment.FromString,
             options,
             channel_credentials,
             insecure,

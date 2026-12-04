@@ -17,6 +17,7 @@ from thunder_sandbox.process import StreamReader, StreamWriter, _ProcessBase
 CLASSES = (
     thunder.Client, thunder.Sandbox, thunder.Filesystem, thunder.Network,
     _ProcessBase, thunder.Process, thunder.ImageCommand, StreamReader, StreamWriter,
+    thunder.Tunnel,
 )
 
 

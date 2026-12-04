@@ -1,12 +1,19 @@
-"""``sandbox.network``: a sandbox's outbound network policy."""
+"""``sandbox.network``: a sandbox's outbound network policy, and tunnels to
+its ports."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import AsyncIterator, Sequence
+from types import TracebackType
 from typing import TYPE_CHECKING
 
+from ._common.exceptions import InvalidRequestError, SandboxTimeoutError
 from ._common.types import NetworkPolicy
 from ._sync import bridge, on_bridge
+from .channels.channel import TunnelHandle
+from .channels.spec import check_seconds
+from .process import StreamReader
 
 if TYPE_CHECKING:
     from .sandbox import Sandbox
@@ -14,7 +21,7 @@ if TYPE_CHECKING:
 
 class Network:
     """A sandbox's network, as ``sandbox.network``: which outbound traffic it
-    lets through."""
+    lets through, and tunnels to the ports it listens on."""
 
     def __init__(self, sandbox: Sandbox) -> None:
         self._sandbox = sandbox
@@ -85,4 +92,175 @@ class Network:
             timeout_sec=timeout_sec,
         ))
 
-    # Later: port forwarding.
+    @on_bridge
+    async def connect_async(self, port: int) -> Tunnel:
+        """Awaitable form of ``connect``."""
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise InvalidRequestError(f"port must be an int from 1 to 65535, got {port!r}")
+        channel = await self._sandbox._get_channel()
+        return Tunnel(await channel.open_tunnel(port), port)
+
+    def connect(self, port: int) -> Tunnel:
+        """A TCP connection to ``port`` in the sandbox, such as 22 for its SSH
+        server, over Thunder's gateways: the port needn't be exposed.
+
+        Returns once the sandbox has connected to the port. The connection
+        survives the network between here and the sandbox failing for up to
+        about four and a half minutes: what was sent is sent again, and
+        every byte arrives once and in order. After that, or if the sandbox
+        restarts, the next read or write raises ``ConnectionError``.
+
+        Only sandboxes that boot their image as the whole VM can be
+        connected to; others raise ``UnsupportedFeatureError``. A port
+        nothing listens on raises ``ConnectionError`` after about 10
+        seconds, and a sandbox with 256 tunnels open ``CapacityError``.
+        Close the tunnel when done, or use it as a context manager."""
+        return bridge().run(self.connect_async(port))
+
+
+class _Chunks:
+    """A tunnel's incoming bytes for a ``StreamReader``. Not a generator: one
+    that raised would be finished, and the next read would look like the
+    end of the stream."""
+
+    def __init__(self, handle: TunnelHandle) -> None:
+        self._handle = handle
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self
+
+    async def __anext__(self) -> bytes:
+        chunk = await self._handle.read()
+        if not chunk:
+            raise StopAsyncIteration
+        return chunk
+
+
+class Tunnel:
+    """A TCP connection to a port in a sandbox, from ``sandbox.network.connect``.
+
+    Reads return ``bytes``. A tunnel holds up to 4 MiB in each direction
+    that the other side hasn't taken yet: ``write`` waits while that much is
+    outstanding, and the sandbox's side waits until this one reads. Use one
+    reader and one writer at a time.
+
+    Once the tunnel is lost, reads (after everything that arrived) and
+    writes raise ``ConnectionError``; after ``close`` they raise
+    ``ValueError``."""
+
+    def __init__(self, handle: TunnelHandle, port: int) -> None:
+        self._handle = handle
+        self._port = port
+        self._reader: StreamReader[bytes] = StreamReader(_Chunks(handle), text=False)
+
+    def __repr__(self) -> str:
+        state = "closed" if self.closed else "open"
+        return f"<Tunnel {self._handle.id} to port {self._port}, {state}>"
+
+    @property
+    def id(self) -> str:
+        """The tunnel's ID, chosen by this client."""
+        return self._handle.id
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    @property
+    def closed(self) -> bool:
+        """Whether the tunnel has ended: both sides closed it, ``close`` was
+        called, or it was lost."""
+        return self._handle.closed
+
+    @on_bridge
+    async def read_async(self, n: int = -1) -> bytes:
+        """Awaitable form of ``read``."""
+        return await self._reader.read_async(n)
+
+    def read(self, n: int = -1) -> bytes:
+        """Up to ``n`` bytes, waiting only until some arrive; with ``n``
+        negative (the default), everything until the sandbox's side closes.
+        Empty once it has closed and everything before was read."""
+        return bridge().run(self.read_async(n))
+
+    @on_bridge
+    async def readline_async(self) -> bytes:
+        """Awaitable form of ``readline``."""
+        return await self._reader.readline_async()
+
+    def readline(self) -> bytes:
+        """One line including its newline; empty once the sandbox's side has
+        closed and everything before was read."""
+        return bridge().run(self.readline_async())
+
+    @on_bridge
+    async def write_async(self, data: bytes) -> None:
+        """Awaitable form of ``write``."""
+        await self._handle.write(data)
+
+    def write(self, data: bytes) -> None:
+        """Send ``data``. Returns once it is queued, which waits while 4 MiB
+        written earlier hasn't reached the sandbox's side. ``ValueError``
+        after ``write_eof``."""
+        bridge().run(self.write_async(data))
+
+    @on_bridge
+    async def write_eof_async(self) -> None:
+        """Awaitable form of ``write_eof``."""
+        await self._handle.write_eof()
+
+    def write_eof(self) -> None:
+        """Close this side for writing, once what was written is sent; the
+        sandbox's side still reads to the end and can keep writing."""
+        bridge().run(self.write_eof_async())
+
+    @on_bridge
+    async def wait_closed_async(self, *, timeout_sec: float | None = None) -> None:
+        """Awaitable form of ``wait_closed``."""
+        check_seconds(timeout_sec, "timeout_sec")
+        try:
+            await asyncio.wait_for(self._handle.wait_closed(), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            raise SandboxTimeoutError(
+                f"tunnel {self._handle.id} did not end within {timeout_sec} seconds"
+            ) from None
+
+    def wait_closed(self, *, timeout_sec: float | None = None) -> None:
+        """Wait until the tunnel ends. It ends cleanly once both sides have
+        closed for writing and read everything; ``ConnectionError`` if it
+        was lost instead. ``timeout_sec`` limits only this wait: on expiry
+        it raises ``SandboxTimeoutError``."""
+        bridge().run(self.wait_closed_async(timeout_sec=timeout_sec))
+
+    @on_bridge
+    async def close_async(self) -> None:
+        """Awaitable form of ``close``."""
+        await self._handle.close()
+
+    def close(self) -> None:
+        """End the tunnel now, resetting the connection in the sandbox and
+        discarding anything not yet delivered. Does nothing once it has
+        ended, other than make later reads and writes raise ``ValueError``."""
+        bridge().run(self.close_async())
+
+    def __enter__(self) -> Tunnel:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Tunnel:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.close_async()
