@@ -357,10 +357,10 @@ class WaitUntilReadyTest(_ApiTest):
     async def test_a_failed_build_says_why(self) -> None:
         self.sandbox["status"] = "building"
         sandbox = await thunder.Sandbox.from_id_async("sbx-1", client=self.client)
-        self.answers[("GET", "/sandboxes/sbx-1")] = [
-            dict(self.sandbox, status="failed", failure_code="sandbox_image_build_failed",
-                 failure="Sandbox image build failed (BUILD_FAILED): docker build failed"),
-        ]
+        self.sandbox.update(
+            status="failed", failure_code="sandbox_image_build_failed",
+            failure="Sandbox image build failed (BUILD_FAILED): docker build failed",
+        )
         self.client._wait_endpoint_available = False
         with self.assertRaisesRegex(thunder.SandboxFailedError, "docker build failed") as caught:
             await sandbox.wait_until_ready_async(timeout_sec=60)
