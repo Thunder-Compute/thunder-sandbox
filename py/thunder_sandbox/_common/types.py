@@ -207,10 +207,6 @@ class SandboxInfo:
     cmd: tuple[str, ...] = ()
     workdir: str | None = None
     restart: RestartPolicy | None = None
-    # Whether the sandbox serves Thunder's gateways once ready: it runs a guest
-    # daemon (every VM-root sandbox, and timing-sensitive ones from SDK 1.0.0
-    # on). Fixed at creation, unlike gateway_enabled.
-    gateway_capable: bool = False
     # Whether the sandbox can be reached through Thunder's gateways. Only
     # while it is ready.
     gateway_enabled: bool = False
