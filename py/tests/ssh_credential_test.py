@@ -40,6 +40,7 @@ class WriteFilesTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(shutil.rmtree, self.root, True)
         self.paths = ThunderPaths(self.root)
 
+    @unittest.skipUnless(os.name == "posix", "needs POSIX permission bits")
     async def test_the_files_are_a_private_usable_pair(self) -> None:
         store = CredentialStore(self.paths)
         key, certificate, expires_at = await store.write_files(FakeClient())  # type: ignore[arg-type]

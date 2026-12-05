@@ -42,6 +42,7 @@ from .image import Image
 from .network import Network, Tunnel
 from .process import ImageCommand, Process, StreamReader, StreamWriter
 from .sandbox import Sandbox
+from .snapshot import Snapshot, SnapshotFailedError, SnapshotStatus
 from ._version import __version__
 
 __all__ = [
@@ -50,7 +51,8 @@ __all__ = [
     "Image", "ImageCommand", "InternetAccess", "InvalidRequestError", "Network", "NetworkPolicy",
     "NotFoundError", "Pricing", "Process", "RateLimitError", "Resources", "RestartPolicy",
     "RetryableError", "Sandbox", "SandboxError", "SandboxFailedError", "SandboxInfo",
-    "SandboxStatus", "SandboxTimeoutError", "ServiceUnavailableError", "SSHCredential",
+    "SandboxStatus", "SandboxTimeoutError", "ServiceUnavailableError", "Snapshot",
+    "SnapshotFailedError", "SnapshotStatus", "SSHCredential",
     "StreamReader", "StreamWriter", "ThunderError", "ThunderPaths", "Tunnel",
     "UnsupportedFeatureError", "Workspace", "__version__",
 ]

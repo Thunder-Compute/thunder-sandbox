@@ -585,7 +585,20 @@ class Client:
 
         context = None
         try:
-            if image._source == "registry":
+            if image._source == "snapshot":
+                # A snapshot is an image already: its ID reads as one, BUILDING
+                # while the snapshot is taken. It restores only onto a VM.
+                if timing_sensitive:
+                    raise InvalidRequestError(
+                        "a snapshot restores only as a VM sandbox, not a timing_sensitive one"
+                    )
+                response = await self._request(
+                    "GET",
+                    f"/sandbox-images/{image._snapshot_id}",
+                    query=scope,
+                    timeout=self._request_timeout(deadline),
+                )
+            elif image._source == "registry":
                 request_body: dict[str, object] = {
                     "reference": image._registry_url,
                     "username": image._registry_username,

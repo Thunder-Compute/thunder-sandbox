@@ -14,8 +14,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
-from ._common.exceptions import InvalidRequestError
+from ._common.exceptions import ConnectionError, InvalidRequestError
+from ._common.types import MAIN_WORKSPACE_ID
 from ._sync import bridge, on_bridge
 from .channels import ExecutionChannel
 from .channels._transfer import parse_transfer_path
@@ -166,4 +168,45 @@ class Filesystem:
             remote_path, local_path, contents_only=contents_only, timeout_sec=timeout_sec,
         ))
 
-    # Later: snapshot (taken live, while the sandbox runs).
+    @on_bridge
+    async def snapshot_async(self, name: str | None = None) -> str:
+        """Awaitable form of ``snapshot``."""
+        if name is not None and (
+            not isinstance(name, str) or not name.strip() or len(name) > 128
+        ):
+            raise InvalidRequestError("snapshot name must be a non-empty string of at most 128 characters")
+        sandbox = self._sandbox
+        workspace_id = sandbox.workspace_id
+        response = await sandbox._client._request(
+            "POST",
+            f"/sandboxes/{quote(sandbox.id, safe='')}/snapshot",
+            body={"name": name} if name is not None else {},
+            query={} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id},
+        )
+        snapshot_id = response.get("id")
+        if not isinstance(snapshot_id, str) or not snapshot_id:
+            raise ConnectionError("Thunder did not return a snapshot ID")
+        return snapshot_id
+
+    def snapshot(self, name: str | None = None) -> str:
+        """Snapshot the sandbox's filesystem, live, and return the snapshot's
+        ID at once, while Thunder takes it in the background.
+
+        The filesystem is captured a few seconds after this returns, not as
+        it returns: writes made meanwhile may or may not be in the snapshot.
+        ``Snapshot.from_id(snapshot_id).wait_until_ready()`` returns once it
+        is taken and saved; anything written after that is not in it.
+
+        The snapshot keeps every file the sandbox changed, the image it runs
+        and its image command (entrypoint, cmd, workdir), but not memory or
+        running processes; files being written as it is taken may be caught
+        part-way, as after a power cut. Start sandboxes from it with
+        ``Sandbox.create(image=Image.from_snapshot(snapshot_id))``; follow
+        it with ``Snapshot.from_id(snapshot_id)``.
+
+        Only VM sandboxes (not ``timing_sensitive``) started from an image
+        can be snapshotted, and only once ready; one snapshot of a sandbox is
+        taken at a time. ``name`` labels it, at most 128 characters; default,
+        the sandbox's ID and the time.
+        """
+        return bridge().run(self.snapshot_async(name))

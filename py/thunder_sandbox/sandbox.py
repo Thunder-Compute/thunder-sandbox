@@ -98,6 +98,9 @@ class Sandbox:
         # The kind chosen first, which a replacement after _close_connection
         # keeps: by then gateway_enabled may be false (a finished sandbox).
         self._channel_kind: _ChannelType | None = None
+        # Added to wait_until_ready's timeout for a sandbox this handle
+        # created from a snapshot: its disk is restored before it boots.
+        self._restore_budget_sec = 0.0
         self.filesystem = Filesystem(self)
         self.network = Network(self)
 
@@ -207,6 +210,10 @@ class Sandbox:
                 raise SandboxFailedError(
                     f"this Thunder API did not start the sandbox in workspace "
                     f"{workspace_id!r}; it may not support workspaces"
+                )
+            if image is not None and image._source == "snapshot":
+                sandbox._restore_budget_sec = _restore_budget_sec(
+                    sandbox._info.resources.storage_gib
                 )
             return sandbox
         except BaseException:
@@ -418,10 +425,15 @@ class Sandbox:
     async def wait_until_ready_async(self, *, timeout_sec: float | None = 300) -> Sandbox:
         """Awaitable form of ``wait_until_ready``."""
         check_seconds(timeout_sec, "timeout_sec")
-        deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+        deadline = (
+            None
+            if timeout_sec is None
+            else time.monotonic() + timeout_sec + self._restore_budget_sec
+        )
         if not await self._wait_for_startup(deadline):
             raise SandboxTimeoutError(
-                f"sandbox {self.id} did not become ready within {timeout_sec} seconds"
+                f"sandbox {self.id} did not become ready within "
+                f"{timeout_sec + self._restore_budget_sec:g} seconds"
             )
         if self.status == SandboxStatus.READY:
             return self
@@ -431,7 +443,13 @@ class Sandbox:
         )
 
     def wait_until_ready(self, *, timeout_sec: float | None = 300) -> Sandbox:
-        """Wait for the sandbox to start, without checking application health."""
+        """Wait for the sandbox to start, without checking application health.
+
+        A sandbox created from a snapshot (by this handle) first has its disk
+        restored, which may take minutes: its wait gets that restore's budget
+        on top of ``timeout_sec``, ten minutes plus six seconds per GiB of
+        storage.
+        """
         return bridge().run(self.wait_until_ready_async(timeout_sec=timeout_sec))
 
     @on_bridge
@@ -1579,6 +1597,13 @@ def _grpc_channel() -> _ChannelType:
     from .channels.grpc_channel import GRPCChannel
 
     return GRPCChannel
+
+
+def _restore_budget_sec(storage_gib: int) -> float:
+    """How much longer a sandbox restored from a snapshot may take to start:
+    the API's own restore budget, five minutes plus six seconds per GiB, and
+    five more for the restore itself."""
+    return 600.0 + 6.0 * max(storage_gib, 0)
 
 
 def _exit_code(status: SandboxStatus) -> int | None:

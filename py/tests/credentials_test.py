@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 import tempfile
@@ -116,6 +117,7 @@ class CredentialStoreTest(unittest.IsolatedAsyncioTestCase):
         await self.store().ensure(client)  # type: ignore[arg-type]
         self.assertEqual(len(client.requests), 2)
 
+    @unittest.skipUnless(os.name == "posix", "needs POSIX permission bits")
     async def test_cache_files_are_private_and_complete(self) -> None:
         _credentials.key_directory(self.paths).mkdir(mode=0o755)
         _credentials.key_directory(self.paths).chmod(0o755)

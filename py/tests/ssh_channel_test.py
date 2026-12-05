@@ -170,6 +170,7 @@ class KillRequestTest(unittest.TestCase):
         command = _jobs.submission_command(spec(), "true", RemoteJobPaths(EXEC_ID))
         self.assertRegex(command, r'nohup setsid sh "\$job/launch.sh" [^\n]* 9>&- &')
 
+    @unittest.skipUnless(os.name == "posix", "needs POSIX process groups and sh")
     def test_the_kill_forms_reach_a_process_group_in_every_sh(self) -> None:
         # dash refuses "kill -TERM -- -PID" ("Illegal number"), so the forms
         # carry no "--".

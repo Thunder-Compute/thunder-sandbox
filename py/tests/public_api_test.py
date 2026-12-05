@@ -75,7 +75,7 @@ class ImageTest(unittest.TestCase):
         self.assertFalse(hasattr(thunder.Client, "resolve_image"))
         self.assertFalse(hasattr(thunder.Client, "resolve_image_async"))
         public = {name for name in vars(thunder.Image) if not name.startswith("_")}
-        self.assertEqual(public, {"from_registry", "from_dockerfile"})
+        self.assertEqual(public, {"from_registry", "from_dockerfile", "from_snapshot"})
 
     def test_equality_is_the_recipe(self) -> None:
         url = "ghcr.io/org/app"
