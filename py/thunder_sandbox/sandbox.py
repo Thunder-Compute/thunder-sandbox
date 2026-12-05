@@ -95,9 +95,6 @@ class Sandbox:
         self._client = client
         self._info = info
         self._channel: ExecutionChannel | None = None
-        # Whether _channel was chosen before the sandbox was ready, and so may
-        # be replaced once it is (see _get_channel).
-        self._channel_provisional = False
         self.filesystem = Filesystem(self)
         self.network = Network(self)
 
@@ -951,8 +948,7 @@ class Sandbox:
     # ------------------------------------------------------------ internals
 
     async def _get_channel(self) -> ExecutionChannel:
-        """The sandbox's channel, chosen from what the sandbox is and kept,
-        except a timing-sensitive sandbox's choice made before it was ready.
+        """The sandbox's channel, chosen once from what the sandbox is and kept.
 
         - gRPC, through Thunder's gateways, for a sandbox that boots its image
           as the whole VM (VM-root): the API reports ``vm`` without
@@ -963,25 +959,18 @@ class Sandbox:
           ``gateway_enabled`` (one from SDK 1.0.0 or newer, which runs a guest
           daemon beside its SSH server), else SSH as root in the sandbox's
           own environment. ``gateway_enabled`` is known only once the
-          sandbox is ready, so a choice made before then is provisional and
-          replaced once it is: neither channel reaches a sandbox that isn't
-          ready, so nothing is lost.
+          sandbox is ready, and neither channel reaches it before then, so
+          a call made earlier waits for the sandbox's startup to end first.
         - Of sandboxes from before SDK 1.0, one with an image runs it as a
           container in its VM (SSH-Docker), and one without runs on the VM
           itself (SSH-Host).
         """
-        info = self._info
-        wanted = _channel_type(info)
-        if self._channel is not None and self._channel_provisional:
-            if type(self._channel) is not wanted:
-                stale, self._channel = self._channel, None
-                await stale.close()
-            elif info.status is SandboxStatus.READY:
-                self._channel_provisional = False
+        if self._channel is None and self._info.timing_sensitive and self._info.status is SandboxStatus.CREATED:
+            # Bounded by the sandbox's own startup, which ends ready or failed.
+            await self._wait_for_startup(None)
         if self._channel is None:
             # A callable, so the channel sees the info a refresh replaces.
-            self._channel = wanted(self._client, lambda: self._info)
-            self._channel_provisional = info.timing_sensitive and info.status is not SandboxStatus.READY
+            self._channel = _channel_type(self._info)(self._client, lambda: self._info)
         return self._channel
 
     async def _close_connection(self) -> None:
@@ -990,7 +979,6 @@ class Sandbox:
         # connection's. The new one is of the same kind: the choice depends
         # only on what never changes.
         channel, self._channel = self._channel, None
-        self._channel_provisional = False
         if channel is not None:
             await channel.close()
 

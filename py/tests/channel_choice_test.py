@@ -61,12 +61,17 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
 
     @needs_grpc
     async def test_a_timing_sensitive_choice_waits_for_ready(self) -> None:
-        # Before it is ready the API reports no gateway, so SSH is chosen for
-        # now; once ready with the gateway, gRPC replaces it and is kept.
+        # Before it is ready the API reports no gateway, so the choice waits
+        # for startup to end; once ready with the gateway, gRPC is chosen.
         sandbox = self.sandbox(status=SandboxStatus.CREATED, timing_sensitive=True, gateway_enabled=False)
-        self.assertIs(type(await sandbox._get_channel()), SSHChannel)
-        sandbox._info = replace(READY_VM, timing_sensitive=True, gateway_enabled=True)
-        channel = await sandbox._get_channel()
+
+        async def startup(deadline: float | None) -> bool:
+            sandbox._info = replace(READY_VM, timing_sensitive=True, gateway_enabled=True)
+            return True
+
+        with mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup) as waited:
+            channel = await sandbox._get_channel()
+        waited.assert_awaited_once_with(None)
         self.assertIsInstance(channel, GRPCChannel)
         sandbox._info = replace(READY_VM, status=SandboxStatus.FINISHED, timing_sensitive=True, gateway_enabled=False)
         self.assertIs(await sandbox._get_channel(), channel)
