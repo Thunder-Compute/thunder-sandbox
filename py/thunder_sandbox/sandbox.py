@@ -95,6 +95,9 @@ class Sandbox:
         self._client = client
         self._info = info
         self._channel: ExecutionChannel | None = None
+        # Whether _channel was chosen before the sandbox was ready, and so may
+        # be replaced once it is (see _get_channel).
+        self._channel_provisional = False
         self.filesystem = Filesystem(self)
         self.network = Network(self)
 
@@ -948,23 +951,37 @@ class Sandbox:
     # ------------------------------------------------------------ internals
 
     async def _get_channel(self) -> ExecutionChannel:
-        """The sandbox's channel, chosen from what the sandbox is, which never
-        changes, so the first choice is kept.
+        """The sandbox's channel, chosen from what the sandbox is and kept,
+        except a timing-sensitive sandbox's choice made before it was ready.
 
         - gRPC, through Thunder's gateways, for a sandbox that boots its image
           as the whole VM (VM-root): the API reports ``vm`` without
           ``timing_sensitive``. Only gRPC, whether or not it is ready yet: a
           call to one that isn't ready, or whose gateway route isn't up yet,
           is retried as any unreachable call is (see ``grpc_channel``).
-        - SSH as root in the sandbox's own environment for a timing-sensitive
-          sandbox, recognised by ``timing_sensitive`` whatever ``vm`` says.
+        - For a timing-sensitive (gVisor) sandbox, gRPC if the API reports
+          ``gateway_enabled`` (one from SDK 1.0.0 or newer, which runs a guest
+          daemon beside its SSH server), else SSH as root in the sandbox's
+          own environment. ``gateway_enabled`` is known only once the
+          sandbox is ready, so a choice made before then is provisional and
+          replaced once it is: neither channel reaches a sandbox that isn't
+          ready, so nothing is lost.
         - Of sandboxes from before SDK 1.0, one with an image runs it as a
           container in its VM (SSH-Docker), and one without runs on the VM
           itself (SSH-Host).
         """
+        info = self._info
+        wanted = _channel_type(info)
+        if self._channel is not None and self._channel_provisional:
+            if type(self._channel) is not wanted:
+                stale, self._channel = self._channel, None
+                await stale.close()
+            elif info.status is SandboxStatus.READY:
+                self._channel_provisional = False
         if self._channel is None:
             # A callable, so the channel sees the info a refresh replaces.
-            self._channel = _channel_type(self._info)(self._client, lambda: self._info)
+            self._channel = wanted(self._client, lambda: self._info)
+            self._channel_provisional = info.timing_sensitive and info.status is not SandboxStatus.READY
         return self._channel
 
     async def _close_connection(self) -> None:
@@ -973,6 +990,7 @@ class Sandbox:
         # connection's. The new one is of the same kind: the choice depends
         # only on what never changes.
         channel, self._channel = self._channel, None
+        self._channel_provisional = False
         if channel is not None:
             await channel.close()
 
@@ -1531,15 +1549,21 @@ _ChannelType = Callable[[Client, Callable[[], SandboxInfo]], ExecutionChannel]
 def _channel_type(info: SandboxInfo) -> _ChannelType:
     """The channel ``_get_channel`` uses for a sandbox described by ``info``."""
     if info.timing_sensitive:
-        return SSHChannel
+        # A gVisor sandbox from SDK 1.0.0 also serves the gateway, which the
+        # API reports, once it is ready, as gateway_enabled.
+        return _grpc_channel() if info.gateway_enabled else SSHChannel
     if info.vm or info.gateway_enabled:
-        # Imported here: gRPC takes a while to load, and only these use it.
-        from .channels.grpc_channel import GRPCChannel
-
-        return GRPCChannel
+        return _grpc_channel()
     if info.image_id:
         return SSHDockerChannel
     return SSHHostChannel
+
+
+def _grpc_channel() -> _ChannelType:
+    # Imported here: gRPC takes a while to load, and only these use it.
+    from .channels.grpc_channel import GRPCChannel
+
+    return GRPCChannel
 
 
 def _exit_code(status: SandboxStatus) -> int | None:
