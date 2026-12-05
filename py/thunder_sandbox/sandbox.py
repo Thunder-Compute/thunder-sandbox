@@ -956,8 +956,13 @@ class Sandbox:
           ``timing_sensitive``. Only gRPC, whether or not it is ready yet: a
           call to one that isn't ready, or whose gateway route isn't up yet,
           is retried as any unreachable call is (see ``grpc_channel``).
-        - SSH as root in the sandbox's own environment for a timing-sensitive
-          sandbox, recognised by ``timing_sensitive`` whatever ``vm`` says.
+        - gRPC too for a timing-sensitive (gVisor) sandbox the API reports
+          ``gateway_capable``: one from SDK 1.0.0 or newer, which runs a guest
+          daemon beside its SSH server. The field is fixed at creation, so
+          the choice can be made before the sandbox is ready.
+        - SSH as root in the sandbox's own environment for any other
+          timing-sensitive sandbox (one from an older SDK, or an API that
+          doesn't report ``gateway_capable``), whatever ``vm`` says.
         - Of sandboxes from before SDK 1.0, one with an image runs it as a
           container in its VM (SSH-Docker), and one without runs on the VM
           itself (SSH-Host).
@@ -1530,16 +1535,22 @@ _ChannelType = Callable[[Client, Callable[[], SandboxInfo]], ExecutionChannel]
 
 def _channel_type(info: SandboxInfo) -> _ChannelType:
     """The channel ``_get_channel`` uses for a sandbox described by ``info``."""
+    if info.gateway_capable:
+        return _grpc_channel()
     if info.timing_sensitive:
         return SSHChannel
     if info.vm or info.gateway_enabled:
-        # Imported here: gRPC takes a while to load, and only these use it.
-        from .channels.grpc_channel import GRPCChannel
-
-        return GRPCChannel
+        return _grpc_channel()
     if info.image_id:
         return SSHDockerChannel
     return SSHHostChannel
+
+
+def _grpc_channel() -> _ChannelType:
+    # Imported here: gRPC takes a while to load, and only these use it.
+    from .channels.grpc_channel import GRPCChannel
+
+    return GRPCChannel
 
 
 def _exit_code(status: SandboxStatus) -> int | None:
@@ -1657,6 +1668,7 @@ def _info_from_response(response: dict[str, Any]) -> SandboxInfo:
         cmd=_string_tuple(response.get("cmd")),
         workdir=str(response["workdir"]) if response.get("workdir") else None,
         restart=_restart_policy(response.get("restart")),
+        gateway_capable=response.get("gatewayCapable") is True,
         gateway_enabled=response.get("gatewayEnabled") is True,
         _ssh=_ssh_from_response(sandbox_id, response.get("ssh")),
     )
