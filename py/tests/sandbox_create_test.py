@@ -345,9 +345,9 @@ class WaitUntilReadyTest(_ApiTest):
     async def test_a_build_is_waited_out_before_booting(self) -> None:
         self.sandbox["status"] = "building"
         sandbox = await thunder.Sandbox.from_id_async("sbx-1", client=self.client)
-        building = dict(self.sandbox)
-        ready = dict(self.sandbox, status="ready", entrypoint=["python"], cmd=["serve.py"], restart="no")
-        self.answers[("GET", "/sandboxes/sbx-1")] = [building, building, ready]
+        self.answers[("GET", "/sandboxes/sbx-1")] = [dict(self.sandbox), dict(self.sandbox)]
+        # Read after the two building answers above.
+        self.sandbox.update(status="ready", entrypoint=["python"], cmd=["serve.py"], restart="no")
         self.client._wait_endpoint_available = False
         await sandbox.wait_until_ready_async(timeout_sec=60)
         self.assertIs(sandbox.status, thunder.SandboxStatus.READY)
