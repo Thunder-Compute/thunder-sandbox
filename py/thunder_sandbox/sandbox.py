@@ -95,9 +95,11 @@ class Sandbox:
         self._client = client
         self._info = info
         self._channel: ExecutionChannel | None = None
-        # Whether _channel was chosen before the sandbox was ready, and so may
-        # be replaced once it is (see _get_channel).
-        self._channel_provisional = False
+        # The kind, once chosen. Kept after the channel is closed: a
+        # timing-sensitive sandbox's kind follows gateway_enabled, which the
+        # API reports only while the sandbox is ready (see _get_channel).
+        self._channel_factory: _ChannelType | None = None
+        self._channel_lock = asyncio.Lock()
         self.filesystem = Filesystem(self)
         self.network = Network(self)
 
@@ -951,8 +953,7 @@ class Sandbox:
     # ------------------------------------------------------------ internals
 
     async def _get_channel(self) -> ExecutionChannel:
-        """The sandbox's channel, chosen from what the sandbox is and kept,
-        except a timing-sensitive sandbox's choice made before it was ready.
+        """The sandbox's channel, chosen from what the sandbox is and kept.
 
         - gRPC, through Thunder's gateways, for a sandbox that boots its image
           as the whole VM (VM-root): the API reports ``vm`` without
@@ -962,35 +963,46 @@ class Sandbox:
         - For a timing-sensitive (gVisor) sandbox, gRPC if the API reports
           ``gateway_enabled`` (one from SDK 1.0.0 or newer, which runs a guest
           daemon beside its SSH server), else SSH as root in the sandbox's
-          own environment. ``gateway_enabled`` is known only once the
-          sandbox is ready, so a choice made before then is provisional and
-          replaced once it is: neither channel reaches a sandbox that isn't
-          ready, so nothing is lost.
+          own environment. ``gateway_enabled`` is reported only while the
+          sandbox is ready, so a call made before then waits until the
+          sandbox has left ``created`` and chooses from that snapshot. The
+          choice is kept, including once the sandbox has stopped and
+          ``gateway_enabled`` is false, and a channel opened after this one
+          is closed is of that same kind.
         - Of sandboxes from before SDK 1.0, one with an image runs it as a
           container in its VM (SSH-Docker), and one without runs on the VM
           itself (SSH-Host).
         """
-        info = self._info
-        wanted = _channel_type(info)
-        if self._channel is not None and self._channel_provisional:
-            if type(self._channel) is not wanted:
-                stale, self._channel = self._channel, None
-                await stale.close()
-            elif info.status is SandboxStatus.READY:
-                self._channel_provisional = False
-        if self._channel is None:
+        if self._channel is not None:
+            return self._channel
+        async with self._channel_lock:
+            if self._channel is not None:
+                return self._channel
+            if self._channel_factory is None:
+                info = self._info
+                if (
+                    info.timing_sensitive
+                    and not info.gateway_enabled
+                    and info.status is SandboxStatus.CREATED
+                ):
+                    # gateway_enabled is reported only once the sandbox is
+                    # ready, and the channel returned here is what this call
+                    # checks and uses. Wait for that snapshot, then keep the
+                    # kind it shows.
+                    await self._wait_for_startup(None)
+                    info = self._info
+                self._channel_factory = _channel_type(info)
             # A callable, so the channel sees the info a refresh replaces.
-            self._channel = wanted(self._client, lambda: self._info)
-            self._channel_provisional = info.timing_sensitive and info.status is not SandboxStatus.READY
-        return self._channel
+            self._channel = self._channel_factory(self._client, lambda: self._info)
+            return self._channel
 
     async def _close_connection(self) -> None:
         # Dropped once closed, so a later call (on a stopped sandbox, or after
         # a stop that failed) gets a new channel and its answer, not a closed
-        # connection's. The new one is of the same kind: the choice depends
-        # only on what never changes.
+        # connection's. It is the kind already chosen: gateway_enabled is
+        # reported only while a timing-sensitive sandbox is ready, and the
+        # choice made then still holds once that flag is false.
         channel, self._channel = self._channel, None
-        self._channel_provisional = False
         if channel is not None:
             await channel.close()
 
