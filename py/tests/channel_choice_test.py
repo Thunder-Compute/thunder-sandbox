@@ -54,6 +54,17 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(info=info):
                 self.assertIsInstance(await self.sandbox(**info)._get_channel(), GRPCChannel)
 
+    @needs_grpc
+    async def test_a_gateway_capable_timing_sensitive_sandbox_uses_grpc(self) -> None:
+        # gateway_capable is fixed at creation, so gRPC is chosen even before
+        # the sandbox is ready and the gateway route is up.
+        for info in (
+            {"timing_sensitive": True, "gateway_capable": True},
+            {"timing_sensitive": True, "gateway_capable": True, "status": SandboxStatus.CREATED, "gateway_enabled": False},
+        ):
+            with self.subTest(info=info):
+                self.assertIsInstance(await self.sandbox(**info)._get_channel(), GRPCChannel)
+
     async def test_other_sandboxes_use_ssh(self) -> None:
         for info, kind in (
             ({"gateway_enabled": False, "timing_sensitive": True}, SSHChannel),
