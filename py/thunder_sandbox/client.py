@@ -11,6 +11,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import aiohttp
 import asyncssh
@@ -592,9 +593,12 @@ class Client:
                     raise InvalidRequestError(
                         "a snapshot restores only as a VM sandbox, not a timing_sensitive one"
                     )
+                snapshot_id = image._snapshot_id
+                if not isinstance(snapshot_id, str):
+                    raise InvalidRequestError("image must be created with Image.from_snapshot()")
                 response = await self._request(
                     "GET",
-                    f"/sandbox-images/{image._snapshot_id}",
+                    f"/sandbox-images/{quote(snapshot_id, safe='')}",
                     query=scope,
                     timeout=self._request_timeout(deadline),
                 )
@@ -895,7 +899,7 @@ class Client:
             try:
                 response = await self._request(
                     "GET",
-                    f"/sandbox-images/{image_id}",
+                    f"/sandbox-images/{quote(image_id, safe='')}",
                     query=scope,
                     timeout=self._request_timeout(deadline),
                 )

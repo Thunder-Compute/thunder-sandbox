@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 from enum import Enum
 from typing import Any
+from urllib.parse import quote
 
 from ._common.exceptions import (
     ConnectionError,
@@ -113,7 +114,9 @@ class Snapshot:
     async def refresh_async(self) -> Snapshot:
         """Awaitable form of ``refresh``."""
         response = await self._client._request(
-            "GET", f"/sandbox-snapshots/{self._id}", query=_scope(await self._resolve_workspace())
+            "GET",
+            f"/sandbox-snapshots/{quote(self._id, safe='')}",
+            query=_scope(await self._resolve_workspace()),
         )
         self._update(response)
         return self
@@ -158,7 +161,11 @@ class Snapshot:
     @on_bridge
     async def delete_async(self) -> None:
         """Awaitable form of ``delete``."""
-        await self._client._request("DELETE", f"/sandbox-snapshots/{self._id}")
+        await self._client._request(
+            "DELETE",
+            f"/sandbox-snapshots/{quote(self._id, safe='')}",
+            query=_scope(await self._resolve_workspace()),
+        )
 
     def delete(self) -> None:
         """Delete the snapshot, stopping it if it is still being taken.
