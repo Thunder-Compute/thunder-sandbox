@@ -14,6 +14,10 @@ venv/
 env/
 
 # Python packaging
+# Copied from the repository root when the package is built.
+/py/README.md
+/py/LICENSE
+/py/NOTICE
 build/
 dist/
 *.egg-info/

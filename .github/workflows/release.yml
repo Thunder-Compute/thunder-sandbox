@@ -3,7 +3,8 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      # Each language's releases are tagged with its prefix: py/v1.0.0.
+      - "py/v*"
 
 permissions:
   contents: read
