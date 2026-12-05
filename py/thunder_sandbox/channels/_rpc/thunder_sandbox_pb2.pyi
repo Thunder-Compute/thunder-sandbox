@@ -216,7 +216,7 @@ class ExecStatus(_message.Message):
     def __init__(self, exec_id: _Optional[str] = ..., state: _Optional[_Union[ExecStatus.State, str]] = ..., reason: _Optional[_Union[ExitReason, str]] = ..., returncode: _Optional[int] = ...) -> None: ...
 
 class UploadRequest(_message.Message):
-    __slots__ = ("sandbox_id", "transfer_id", "destination", "contents_only", "name", "user_id", "user_name", "group_id", "group_name")
+    __slots__ = ("sandbox_id", "transfer_id", "destination", "contents_only", "name", "user_id", "user_name", "group_id", "group_name", "size")
     SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
     TRANSFER_ID_FIELD_NUMBER: _ClassVar[int]
     DESTINATION_FIELD_NUMBER: _ClassVar[int]
@@ -226,6 +226,7 @@ class UploadRequest(_message.Message):
     USER_NAME_FIELD_NUMBER: _ClassVar[int]
     GROUP_ID_FIELD_NUMBER: _ClassVar[int]
     GROUP_NAME_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
     sandbox_id: str
     transfer_id: str
     destination: bytes
@@ -235,7 +236,8 @@ class UploadRequest(_message.Message):
     user_name: str
     group_id: int
     group_name: str
-    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., destination: _Optional[bytes] = ..., contents_only: bool = ..., name: _Optional[bytes] = ..., user_id: _Optional[int] = ..., user_name: _Optional[str] = ..., group_id: _Optional[int] = ..., group_name: _Optional[str] = ...) -> None: ...
+    size: int
+    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., destination: _Optional[bytes] = ..., contents_only: bool = ..., name: _Optional[bytes] = ..., user_id: _Optional[int] = ..., user_name: _Optional[str] = ..., group_id: _Optional[int] = ..., group_name: _Optional[str] = ..., size: _Optional[int] = ...) -> None: ...
 
 class UploadMessage(_message.Message):
     __slots__ = ("request", "chunk")
@@ -272,18 +274,20 @@ class DownloadRequest(_message.Message):
     def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., source: _Optional[bytes] = ..., contents_only: bool = ..., offset: _Optional[int] = ...) -> None: ...
 
 class TransferChunk(_message.Message):
-    __slots__ = ("sandbox_id", "transfer_id", "offset", "data", "eof")
+    __slots__ = ("sandbox_id", "transfer_id", "offset", "data", "eof", "size")
     SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
     TRANSFER_ID_FIELD_NUMBER: _ClassVar[int]
     OFFSET_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
     EOF_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
     sandbox_id: str
     transfer_id: str
     offset: int
     data: bytes
     eof: bool
-    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., eof: bool = ...) -> None: ...
+    size: int
+    def __init__(self, sandbox_id: _Optional[str] = ..., transfer_id: _Optional[str] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., eof: bool = ..., size: _Optional[int] = ...) -> None: ...
 
 class MetricsRequest(_message.Message):
     __slots__ = ("sandbox_id",)

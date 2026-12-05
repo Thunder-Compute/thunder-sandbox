@@ -2,17 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
-import os
-import shlex
-import subprocess
-
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-
-from .exceptions import InvalidRequestError
 
 
 class SandboxStatus(str, Enum):
@@ -145,7 +138,24 @@ class Workspace:
 
 
 @dataclass(frozen=True)
-class SSHProxyJump:
+class SSHCredential:
+    """Files that let OpenSSH log in to a sandbox, from
+    ``sandbox.network.ssh_credential``: a key, and a certificate that
+    authorises it for the sandbox's workspace until ``expires_at``.
+
+    ``identity_file`` is the same on every call; ``certificate_file`` differs
+    by workspace, so pass both (``-i`` and ``-o CertificateFile=``)."""
+
+    identity_file: Path
+    certificate_file: Path
+    user: str
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class _SSHJump:
+    """A jump host on the way to a sandbox's SSH server. Internal."""
+
     host: str
     port: int
     user: str
@@ -153,70 +163,14 @@ class SSHProxyJump:
 
 
 @dataclass(frozen=True)
-class SSHConnection:
+class _SSHEndpoint:
+    """Where a sandbox's SSH server is, as the API reports it. Internal: only
+    the SSH channels connect to it."""
+
     host: str
     port: int
     user: str
-    # Where the workspace's credential is cached, for callers that shell out
-    # to ssh. The SDK's own connections do not read these: it holds the key and
-    # certificate as values, so a client whose cache is unwritable still works.
-    private_key_path: Path | None = None
-    certificate_path: Path | None = None
-    proxy_jump: SSHProxyJump | None = None
-
-    @property
-    def command(self) -> tuple[str, ...]:
-        if self.private_key_path is None or self.certificate_path is None:
-            raise InvalidRequestError(
-                "no SSH credential is cached on this machine; connect through "
-                "the SDK, which does not require one on disk"
-            )
-        command = [
-            "ssh", "-i", str(self.private_key_path),
-            "-o", f'CertificateFile="{self.certificate_path.as_posix()}"',
-            "-p", str(self.port),
-            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-        ]
-        # Sandboxes are short-lived and their SSH ports are reused, so a
-        # known-hosts entry outlives the sandbox that created it and makes ssh
-        # refuse the next one. Nothing verifies the first connection anyway, so
-        # keep no file rather than one guaranteed to go stale.
-        command.extend((
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "LogLevel=ERROR",
-        ))
-        if self.proxy_jump is not None:
-            jump = self.proxy_jump
-            # OpenSSH does not pass the destination's -i/CertificateFile to -J.
-            # Supply both explicitly to the proxy and pin its API-provided key.
-            digest = hashlib.sha256(jump.host_key.encode()).hexdigest()
-            known_hosts = self.private_key_path.parent / f"jump-{digest}.known_hosts"
-            try:
-                known_hosts.write_text(
-                    f"thunder-jump {jump.host_key}\n", encoding="utf-8"
-                )
-            except OSError as exc:
-                raise InvalidRequestError(
-                    "cannot cache the jump host key for ssh_command; use the SDK connection"
-                ) from exc
-            proxy = [
-                "ssh", "-F", "none", "-i", str(self.private_key_path),
-                "-o", f'CertificateFile="{self.certificate_path.as_posix()}"',
-                "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-                "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=thunder-jump",
-                "-o", f'UserKnownHostsFile="{known_hosts.as_posix()}"',
-                "-p", str(jump.port), "-l", jump.user, jump.host,
-            ]
-            # ProxyCommand expands percent tokens even in quoted arguments.
-            proxy = [arg.replace("%", "%%") for arg in proxy]
-            proxy[1:1] = ["-W", "[%h]:%p"]
-            proxy_command = (
-                subprocess.list2cmdline(proxy) if os.name == "nt" else shlex.join(proxy)
-            )
-            command.extend(("-o", "ProxyCommand=" + proxy_command))
-        command.append(f"{self.user}@{self.host}")
-        return tuple(command)
+    jump: _SSHJump | None = None
 
 
 @dataclass(frozen=True)
@@ -228,7 +182,6 @@ class SandboxInfo:
     network_policy: NetworkPolicy
     created_at: datetime
     expires_at: datetime | None = None
-    ssh: SSHConnection | None = None
     failure_code: str | None = None
     failure: str | None = None
     image_id: str | None = None
@@ -238,8 +191,8 @@ class SandboxInfo:
     workspace_id: str = MAIN_WORKSPACE_ID
     stopped_at: datetime | None = None
     ready_at: datetime | None = None
-    # True when SSH lands as root in the sandbox's own environment, with no
-    # container to exec into: a sandbox that boots its image as the whole VM,
+    # True when commands run as root in the sandbox's own environment, with
+    # no container around it: a sandbox that boots its image as the whole VM,
     # or a timing-sensitive one.
     vm: bool = False
     # True for a sandbox created with timing_sensitive, which runs its image
@@ -254,9 +207,11 @@ class SandboxInfo:
     cmd: tuple[str, ...] = ()
     workdir: str | None = None
     restart: RestartPolicy | None = None
-    # Whether the sandbox can be reached over gRPC, through Thunder's
-    # gateways, instead of SSH. Only while it is ready.
+    # Whether the sandbox can be reached through Thunder's gateways. Only
+    # while it is ready.
     gateway_enabled: bool = False
+    # Where its SSH server is, for the channels that use it. Internal.
+    _ssh: _SSHEndpoint | None = field(default=None, repr=False, compare=False)
 
 
 # ============================================================ metrics

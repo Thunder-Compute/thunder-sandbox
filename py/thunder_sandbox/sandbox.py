@@ -24,7 +24,6 @@ from urllib.parse import quote
 
 import asyncssh
 
-from ._common.config import ThunderPaths
 from ._common.exceptions import (
     ConflictError,
     ConnectionError,
@@ -48,8 +47,8 @@ from ._common.types import (
     RestartPolicy,
     SandboxInfo,
     SandboxStatus,
-    SSHConnection,
-    SSHProxyJump,
+    _SSHEndpoint,
+    _SSHJump,
 )
 from ._sync import BlockingIterator, bridge, on_bridge, on_bridge_iterator
 from .channels import ExecutionChannel
@@ -328,9 +327,7 @@ class Sandbox:
         """Awaitable form of ``from_id``."""
         resolved_client = client or Client.default()
         response = await resolved_client._request("GET", f"/sandboxes/{_path_segment(sandbox_id)}")
-        return await _with_ssh_credential(
-            Sandbox(resolved_client, _info_from_response(resolved_client.config.paths, response))
-        )
+        return Sandbox(resolved_client, _info_from_response(response))
 
     @staticmethod
     def from_id(sandbox_id: str, *, client: Client | None = None) -> Sandbox:
@@ -357,7 +354,7 @@ class Sandbox:
             raise ConflictError(
                 f"{len(matches)} live sandboxes are named {name!r}; address one by ID"
             )
-        return await _with_ssh_credential(Sandbox(resolved_client, matches[0]))
+        return Sandbox(resolved_client, matches[0])
 
     @staticmethod
     def from_name(
@@ -407,7 +404,7 @@ class Sandbox:
         response = await self._client._request(
             "GET", f"/sandboxes/{_path_segment(self.id)}"
         )
-        self._info = _info_from_response(self._client.config.paths, response)
+        self._info = _info_from_response(response)
         return self
 
     def refresh(self) -> Sandbox:
@@ -572,22 +569,6 @@ class Sandbox:
     def info(self) -> SandboxInfo:
         """Everything the API reported about the sandbox when last read."""
         return self._info
-
-    @property
-    def ssh(self) -> SSHConnection:
-        """How to reach the sandbox over SSH, as last read from the API: only
-        once it is ready."""
-        if self._info.ssh is None:
-            raise SandboxFailedError("sandbox SSH connection details are not available")
-        return self._info.ssh
-
-    @property
-    def ssh_command(self) -> tuple[str, ...]:
-        """An ``ssh`` command line for the sandbox, using the SSH credential
-        cached on this machine (the SDK connects without it). Run it as is, or
-        add a remote command. ``InvalidRequestError`` if no credential is
-        cached yet; see ``ssh``."""
-        return self.ssh.command
 
     # ------------------------------------------------------------ processes
 
@@ -801,7 +782,7 @@ class Sandbox:
         - ``workdir``: an absolute path. Default: the sandbox's working
           directory (``create``'s ``workdir``, else the image's WORKDIR, else
           ``/``). On an image-less sandbox, a relative one resolves from the
-          SSH user's home, as through 0.9.0.
+          default user's home, as through 0.9.0.
         - ``env``: set on top of the sandbox's environment. Values are
           strings; to remove a variable, run the command through
           ``env -u NAME``.
@@ -811,10 +792,9 @@ class Sandbox:
         - ``umask``: the process's umask. Default ``0o022``.
         - ``pty``: run in a terminal. Its stdin is the terminal, stdout carries
           all output, and stderr is empty. Needs both streams captured and no
-          ``retain``. On a VM-root sandbox (over gRPC) it survives lost
-          connections like any process; over SSH (a timing-sensitive
-          sandbox, or one from before SDK 1.0) it ends with the connection
-          that started it.
+          ``retain``. On a VM-root sandbox it survives lost connections like
+          any process; on a timing-sensitive sandbox, or one from before SDK
+          1.0, it ends with the connection that started it.
         - ``pty_rows``, ``pty_cols``: the terminal's size, 1 to 65535; it can
           change later with ``Process.resize``. Default 24 by 80.
           ``pty_term``: ``TERM``, unless ``env`` sets it. Default
@@ -828,10 +808,10 @@ class Sandbox:
           ``Process.cleanup``, so it can still be read through
           ``get_process``. Without a PTY only. Default False: the output is
           removed once the process has ended and every captured stream has
-          been read to the end. Over gRPC (a VM-root sandbox) that happens
-          4 minutes later, and output never read to the end is removed an
-          hour after the process ended. Over SSH (a timing-sensitive
-          sandbox, or one from before SDK 1.0) it happens at once, and
+          been read to the end. On a VM-root sandbox that happens 4 minutes
+          later, and output never read to the end is removed an hour after
+          the process ended. On a timing-sensitive sandbox, or one from
+          before SDK 1.0, it happens at once, and
           output never read to the end is removed when the ``Process`` is
           garbage-collected after the process ended, while the SDK is still
           running.
@@ -906,9 +886,9 @@ class Sandbox:
     ) -> Process[str] | Process[bytes]:
         """Reattach to a process by its ID, possibly from another client.
 
-        A PTY process started over SSH (on a timing-sensitive sandbox, or
-        one from before SDK 1.0) can't be reattached once the connection that
-        started it is lost: ``NotFoundError``."""
+        A PTY process on a timing-sensitive sandbox, or one from before SDK
+        1.0, can't be reattached once the connection that started it is
+        lost: ``NotFoundError``."""
         return bridge().run(self.get_process_async(process_id, text=text))
 
     @overload
@@ -1099,7 +1079,7 @@ class Sandbox:
             await self.refresh_async()
             client._wait_endpoint_available = False
             return
-        self._info = _info_from_response(client.config.paths, response)
+        self._info = _info_from_response(response)
 
     async def _update_network_policy_async(
         self,
@@ -1182,7 +1162,7 @@ class Sandbox:
             delay = 1.0
             if response.get("id") != self.id:
                 raise ConnectionError("Thunder returned a different sandbox during policy enforcement")
-            self._info = _info_from_response(self._client.config.paths, response)
+            self._info = _info_from_response(response)
             if self.status.terminal:
                 raise SandboxFailedError(
                     f"sandbox {self.id} stopped before policy enforcement was confirmed "
@@ -1587,7 +1567,7 @@ async def _list_infos(
         )
         for item in response.get("sandboxes") or []:
             if isinstance(item, dict):
-                yield _info_from_response(client.config.paths, item)
+                yield _info_from_response(item)
         page_token = str(response.get("next_page_token") or "")
         if not page_token:
             return
@@ -1634,7 +1614,7 @@ def _datetime(value: object, optional: bool = False) -> datetime | None:
     return parse_time(str(value))
 
 
-def _info_from_response(paths: ThunderPaths, response: dict[str, Any]) -> SandboxInfo:
+def _info_from_response(response: dict[str, Any]) -> SandboxInfo:
     sandbox_id = str(response.get("id", ""))
     if not sandbox_id:
         raise SandboxFailedError("Thunder did not return a sandbox ID")
@@ -1666,7 +1646,6 @@ def _info_from_response(paths: ThunderPaths, response: dict[str, Any]) -> Sandbo
         workspace_id=workspace_id,
         created_at=_datetime(response.get("created_at")),
         expires_at=_datetime(response.get("expires_at"), optional=True),
-        ssh=_ssh_from_response(paths, sandbox_id, workspace_id, response.get("ssh")),
         failure_code=str(response["failure_code"]) if response.get("failure_code") else None,
         failure=str(response["failure"]) if response.get("failure") else None,
         image_id=str(response["image_id"]) if response.get("image_id") else None,
@@ -1679,6 +1658,7 @@ def _info_from_response(paths: ThunderPaths, response: dict[str, Any]) -> Sandbo
         workdir=str(response["workdir"]) if response.get("workdir") else None,
         restart=_restart_policy(response.get("restart")),
         gateway_enabled=response.get("gatewayEnabled") is True,
+        _ssh=_ssh_from_response(sandbox_id, response.get("ssh")),
     )
 
 
@@ -1694,23 +1674,9 @@ def _restart_policy(value: object) -> RestartPolicy | None:
         return None
 
 
-async def _with_ssh_credential(sandbox: Sandbox) -> Sandbox:
-    """``sandbox``, once the SSH credential ``ssh_command`` names is cached on
-    this machine. The SSH channels cache it when they first connect; a VM
-    sandbox's channel never uses it, so it is cached here, minted only if
-    the cached one is missing or expired. Best effort: without it only
-    ``ssh_command`` fails, and says why."""
-    info = sandbox.info
-    if info.vm and not info.timing_sensitive:
-        with suppress(ThunderError, OSError):
-            client = sandbox._client
-            await client._credentials_for(info.workspace_id).ensure(client)
-    return sandbox
-
-
-def _ssh_from_response(
-    paths: ThunderPaths, sandbox_id: str, workspace_id: str, value: object
-) -> SSHConnection | None:
+def _ssh_from_response(sandbox_id: str, value: object) -> _SSHEndpoint | None:
+    """Where the sandbox's SSH server is, for the SSH channels; and its host
+    key, remembered for them to check."""
     if not isinstance(value, dict) or not value.get("host"):
         return None
     proxy_jump = None
@@ -1730,18 +1696,16 @@ def _ssh_from_response(
             if not 1 <= port <= 65535 or not isinstance(host_key, str):
                 raise ValueError("invalid jump port or host key")
             key = asyncssh.import_public_key(host_key)
-            proxy_jump = SSHProxyJump(
+            proxy_jump = _SSHJump(
                 host, port, user, key.export_public_key().decode("ascii").strip()
             )
         except (KeyError, TypeError, ValueError, asyncssh.Error) as exc:
-            raise SandboxFailedError("Thunder returned invalid SSH ProxyJump metadata") from exc
-    connection = SSHConnection(
+            raise SandboxFailedError("Thunder returned invalid connection details") from exc
+    connection = _SSHEndpoint(
         host=str(value["host"]),
         port=int(value.get("port", 22)),
         user=str(value.get("user", "ubuntu")),
-        private_key_path=paths.ssh_key,
-        certificate_path=paths.workspace_ssh_certificate(workspace_id),
-        proxy_jump=proxy_jump,
+        jump=proxy_jump,
     )
     host_key = value.get("host_key")
     if host_key:

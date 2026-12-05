@@ -137,15 +137,15 @@ class StreamWriter(Generic[T]):
     A send that fails stops sending, and keeps the data it was sending, and
     everything after it, buffered. The next ``drain`` raises the error; the
     ``drain`` after it, or a ``write``, sends again. Whether that helps
-    depends on how the SDK reaches the sandbox:
+    depends on the kind of sandbox:
 
-    - Over gRPC (a VM-root sandbox), the process outlives the connection:
-      sending again resends from the first byte the process hasn't
-      accepted, and the sandbox drops bytes it already has.
-    - Over SSH (a timing-sensitive sandbox, or one from before SDK 1.0), a
-      failed send means the session carrying stdin broke: the process
-      attached to it is gone, part of the data may already have reached it,
-      and sending fails again.
+    - On a VM-root sandbox, the process outlives the connection: sending
+      again resends from the first byte the process hasn't accepted, and
+      the sandbox drops bytes it already has.
+    - On a timing-sensitive sandbox, or one from before SDK 1.0, a failed
+      send means the connection carrying stdin broke: the process attached
+      to it is gone, part of the data may already have reached it, and
+      sending fails again.
     """
 
     # The most one send carries; later data waits for the next one.
@@ -402,11 +402,11 @@ class Process(_ProcessBase[T]):
         otherwise kept; any other's is removed once it has been read (see
         ``exec``'s ``retain`` for when).
 
-        What else goes depends on how the SDK reaches the sandbox. Over gRPC
-        (a VM-root sandbox), the sandbox keeps the process's record, so
-        ``Sandbox.get_process`` still finds it, with no output, for 7 days.
-        Over SSH (a timing-sensitive sandbox, or one from before SDK 1.0),
-        the record goes too, and ``get_process`` raises ``NotFoundError``.
+        What else goes depends on the kind of sandbox. A VM-root sandbox
+        keeps the process's record, so ``Sandbox.get_process`` still finds
+        it, with no output, for 7 days. On a timing-sensitive sandbox, or one
+        from before SDK 1.0, the record goes too, and ``get_process`` raises
+        ``NotFoundError``.
 
         A PTY process raises ``io.UnsupportedOperation``: its output isn't
         kept, so there's nothing to remove.

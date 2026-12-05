@@ -32,8 +32,7 @@ from ._common.types import (
     RestartPolicy,
     SandboxInfo,
     SandboxStatus,
-    SSHConnection,
-    SSHProxyJump,
+    SSHCredential,
     Workspace,
 )
 from .client import Client
@@ -51,7 +50,7 @@ __all__ = [
     "Image", "ImageCommand", "InternetAccess", "InvalidRequestError", "Network", "NetworkPolicy",
     "NotFoundError", "Pricing", "Process", "RateLimitError", "Resources", "RestartPolicy",
     "RetryableError", "Sandbox", "SandboxError", "SandboxFailedError", "SandboxInfo",
-    "SandboxStatus", "SandboxTimeoutError", "ServiceUnavailableError", "SSHConnection",
-    "SSHProxyJump", "StreamReader", "StreamWriter", "ThunderError", "ThunderPaths", "Tunnel",
+    "SandboxStatus", "SandboxTimeoutError", "ServiceUnavailableError", "SSHCredential",
+    "StreamReader", "StreamWriter", "ThunderError", "ThunderPaths", "Tunnel",
     "UnsupportedFeatureError", "Workspace", "__version__",
 ]

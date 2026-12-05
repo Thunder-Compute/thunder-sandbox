@@ -63,7 +63,7 @@ from .._common.exceptions import (
     UnsupportedFeatureError,
 )
 from .. import _credentials as credentials
-from .._common.types import SandboxInfo, SSHConnection
+from .._common.types import SandboxInfo, _SSHEndpoint
 from ._jobs import (
     JobSpec,
     JobState,
@@ -145,12 +145,12 @@ SESSION_SLOTS = 9
 MAX_PTY_PROCESSES = SESSION_SLOTS - 1
 
 STDIN_UNSUPPORTED = Unsupported(
-    "a process without a PTY gets /dev/null as stdin on the SSH channels; use "
+    "a process without a PTY gets /dev/null as stdin on this sandbox; use "
     "pty=True, or pass input as files, arguments or environment variables"
 )
 
 TIMEOUT_UNSUPPORTED = Unsupported(
-    "the SSH channels enforce no deadline in the sandbox; bound a wait with "
+    "this sandbox enforces no deadline; bound a wait with "
     "Process.wait(timeout_sec=...) and end the process with terminate()"
 )
 
@@ -229,10 +229,10 @@ class _SSHChannelBase(ExecutionChannel):
 
     # ------------------------------------------------------------ connection
 
-    def _ssh(self) -> SSHConnection:
-        ssh = self._info().ssh
+    def _ssh(self) -> _SSHEndpoint:
+        ssh = self._info()._ssh
         if ssh is None:
-            raise SandboxFailedError("sandbox SSH connection details are not available")
+            raise SandboxFailedError("the sandbox's connection details are not available")
         return ssh
 
     async def _open_connection(self) -> asyncssh.SSHClientConnection:
@@ -249,7 +249,7 @@ class _SSHChannelBase(ExecutionChannel):
             connection = await self._open(ssh, credential, known_hosts)
         except (asyncssh.PermissionDenied, asyncssh.ChannelOpenError) as exc:
             if isinstance(exc, asyncssh.ChannelOpenError) and (
-                ssh.proxy_jump is None or exc.code != asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED
+                ssh.jump is None or exc.code != asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED
             ):
                 raise
             # A cached certificate can authenticate and still be refused, by a
@@ -267,8 +267,8 @@ class _SSHChannelBase(ExecutionChannel):
 
     async def _open(
         self,
-        ssh: SSHConnection,
-        credential: credentials.SSHCredential,
+        ssh: _SSHEndpoint,
+        credential: credentials.Credential,
         known_hosts: object,
     ) -> asyncssh.SSHClientConnection:
         options = dict(
@@ -281,8 +281,8 @@ class _SSHChannelBase(ExecutionChannel):
             keepalive_count_max=SSH_KEEPALIVE_COUNT_MAX,
         )
         jump = None
-        if ssh.proxy_jump is not None:
-            proxy = ssh.proxy_jump
+        if ssh.jump is not None:
+            proxy = ssh.jump
             pinned = asyncssh.import_public_key(proxy.host_key)
             jump = await asyncssh.connect(
                 proxy.host, proxy.port, username=proxy.user,
@@ -310,7 +310,7 @@ class _SSHChannelBase(ExecutionChannel):
                 name=f"sandbox {self._sandbox_id} SSH connection"
             )
         except (OSError, asyncssh.Error) as exc:
-            raise ConnectionError(f"could not connect to sandbox over SSH: {exc}") from exc
+            raise ConnectionError(f"could not connect to the sandbox: {exc}") from exc
 
     async def _session(
         self,
@@ -364,7 +364,7 @@ class _SSHChannelBase(ExecutionChannel):
         # A PTY process holds its session, and so its slot, for its whole life.
         if self._pty_processes >= MAX_PTY_PROCESSES:
             raise UnsupportedFeatureError(
-                f"the {self.name} channel runs at most {MAX_PTY_PROCESSES} PTY processes "
+                f"{self.kind} runs at most {MAX_PTY_PROCESSES} PTY processes "
                 "at once per sandbox handle; wait for one to end, or use another handle"
             )
         self._pty_processes += 1  # reserved before any await, so none can overshoot
@@ -387,7 +387,7 @@ class _SSHChannelBase(ExecutionChannel):
                 # the processes and transfers already on it.
                 if connection.is_closed() or not _session_failure(exc):
                     await self._manager.discard(connection)
-                raise ConnectionError(f"could not open a sandbox SSH session: {exc}") from exc
+                raise ConnectionError(f"could not open a session in the sandbox: {exc}") from exc
         except BaseException:
             self._slots.release()
             self._pty_processes -= 1
@@ -1015,7 +1015,7 @@ class _AttachedHandle(ExecHandle):
                 raise drain.error
         status = self._status()
         if status.state is not ExecState.ENDED:
-            raise ConnectionError("sandbox SSH process ended without reporting an exit status")
+            raise ConnectionError("a process in the sandbox ended without reporting an exit status")
         return status
 
     def stdout(self) -> AsyncIterator[bytes]:
@@ -1075,7 +1075,7 @@ class _AttachedHandle(ExecHandle):
             raise _attached_error(exc) from exc
         status = self._status()
         if status.state is not ExecState.ENDED:
-            raise ConnectionError("sandbox SSH process ended without reporting an exit status")
+            raise ConnectionError("a process in the sandbox ended without reporting an exit status")
         return status
 
     async def cleanup(self) -> None:
@@ -1148,7 +1148,7 @@ def _no_stdin() -> io.UnsupportedOperation:
 
 def _attached_error(error: BaseException) -> ConnectionError:
     return ConnectionError(
-        "attached SSH process connection was lost; its remote state is unknown. "
+        "the connection of a process with a PTY was lost; its state is unknown. "
         "Use pty=False for reconnectable unattended commands"
         + (f": {error}" if str(error) else "")
     )

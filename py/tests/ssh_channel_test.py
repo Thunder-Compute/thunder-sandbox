@@ -27,7 +27,7 @@ from thunder_sandbox._common.types import (
     Resources,
     SandboxInfo,
     SandboxStatus,
-    SSHConnection,
+    _SSHEndpoint,
 )
 from thunder_sandbox.channels import _jobs, _ssh_base
 from thunder_sandbox.channels._jobs import JobSpec, JobState, JobStatus, RemoteJobPaths
@@ -56,7 +56,7 @@ def info(**changes: object) -> SandboxInfo:
         resources=Resources(cpu=4, memory_gib=32, storage_gib=50),
         network_policy=NetworkPolicy("open"),
         created_at=datetime.now(timezone.utc),
-        ssh=SSHConnection("sandbox.example", 22, "root"),
+        _ssh=_SSHEndpoint("sandbox.example", 22, "root"),
         vm=True,
         image_id="image",
     )
@@ -108,7 +108,7 @@ class SupportTest(unittest.IsolatedAsyncioTestCase):
             ssh._start_job = mock.AsyncMock(return_value="started")  # type: ignore[method-assign]
             await ssh.exec(ExecRequest(EXEC_ID, ("id",), user="agent", group=1000))
         host = SSHHostChannel(mock.Mock(), info)
-        with self.assertRaisesRegex(UnsupportedFeatureError, "runs commands as its SSH user"):
+        with self.assertRaisesRegex(UnsupportedFeatureError, "runs commands as its default user"):
             await host.exec(ExecRequest(EXEC_ID, ("id",), user="agent"))
 
     def test_terminate_grace_period_is_checked_like_exec(self) -> None:

@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
+from datetime import datetime, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING
 
-from ._common.exceptions import InvalidRequestError, SandboxTimeoutError
-from ._common.types import NetworkPolicy
+from ._common.exceptions import (
+    InvalidRequestError,
+    SandboxTimeoutError,
+    UnsupportedFeatureError,
+)
+from ._common.types import NetworkPolicy, SSHCredential
 from ._sync import bridge, on_bridge
 from .channels.channel import TunnelHandle
 from .channels.spec import check_seconds
@@ -17,6 +22,11 @@ from .process import StreamReader
 
 if TYPE_CHECKING:
     from .sandbox import Sandbox
+
+
+# The account ssh logs in as on a sandbox that boots its image as the whole
+# VM, when the API doesn't say.
+VM_ROOT_SSH_USER = "root"
 
 
 class Network:
@@ -101,8 +111,8 @@ class Network:
         return Tunnel(await channel.open_tunnel(port), port)
 
     def connect(self, port: int) -> Tunnel:
-        """A TCP connection to ``port`` in the sandbox, such as 22 for its SSH
-        server, over Thunder's gateways: the port needn't be exposed.
+        """A TCP connection to ``port`` in the sandbox, over Thunder's
+        gateways: the port needn't be exposed.
 
         Returns once the sandbox has connected to the port. The connection
         survives the network between here and the sandbox failing for up to
@@ -116,6 +126,56 @@ class Network:
         seconds, and a sandbox with 256 tunnels open ``CapacityError``.
         Close the tunnel when done, or use it as a context manager."""
         return bridge().run(self.connect_async(port))
+
+    @on_bridge
+    async def ssh_credential_async(self) -> SSHCredential:
+        """Awaitable form of ``ssh_credential``."""
+        channel = await self._sandbox._get_channel()
+        if channel.name != "grpc":
+            raise UnsupportedFeatureError(
+                "only sandboxes that boot their image as the whole VM can be reached with ssh"
+            )
+        info = self._sandbox.info
+        client = self._sandbox._client
+        identity, certificate, expires_at = await client._credentials_for(
+            info.workspace_id
+        ).write_files(client)
+        return SSHCredential(
+            identity_file=identity,
+            certificate_file=certificate,
+            user=info._ssh.user if info._ssh is not None else VM_ROOT_SSH_USER,
+            expires_at=datetime.fromtimestamp(expires_at, timezone.utc),
+        )
+
+    def ssh_credential(self) -> SSHCredential:
+        """Files that let the system's ``ssh`` (OpenSSH) log in to the sandbox,
+        through a tunnel to its port 22 (see ``connect``):
+
+            cred = sandbox.network.ssh_credential()
+            ssh -i {cred.identity_file} -o CertificateFile={cred.certificate_file} \\
+                -o IdentitiesOnly=yes \\
+                -o ProxyCommand="python -m thunder_sandbox.tunnel {sandbox.id} 22" \\
+                -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null \\
+                {cred.user}@{sandbox.id}
+
+        The key is this machine's, kept under the SDK's root (``ThunderPaths``)
+        and never sent anywhere; the certificate authorises it for every
+        sandbox in this one's workspace until ``expires_at``. Calling again
+        renews the certificate once it has less than 15 minutes left. An
+        expired certificate ends no session already logged in; it only
+        refuses new ones.
+
+        ``python -m thunder_sandbox.tunnel`` is the proxy: run it with a
+        Python that has this SDK installed. It is a process of its own, so it
+        doesn't use this client: it authenticates as the Thunder CLI does,
+        with ``TNR_API_TOKEN`` if set, else the credentials ``tnr login``
+        saved (under ``TNR_HOME``, if set).
+
+        Only sandboxes that boot their image as the whole VM can be reached
+        this way; others raise ``UnsupportedFeatureError``. ``OSError`` if the
+        files can't be written.
+        """
+        return bridge().run(self.ssh_credential_async())
 
 
 class _Chunks:

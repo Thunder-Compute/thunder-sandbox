@@ -54,6 +54,7 @@ class SSHChannel(_SSHChannelBase):
     """
 
     name = "ssh"
+    kind = "a timing-sensitive sandbox"
     OWNER = "uploads are owned by root:root"
     exec_support: ClassVar = {
         "workdir": SUPPORTED,

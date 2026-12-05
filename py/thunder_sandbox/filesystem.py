@@ -4,8 +4,8 @@ Transfers follow the rules in ``channels.spec`` (modelled on ``docker cp``).
 
 Sandbox paths may be relative, resolved here before a request is built, as
 through 0.9.0: on VM and container sandboxes from ``/``, as ``docker cp``
-does (not from the image's WORKDIR); on image-less sandboxes from the SSH
-user's home (``SSHHostChannel.absolute``). Nothing is expanded: ``~/x`` is
+does (not from the image's WORKDIR); on image-less sandboxes from the
+default user's home (``SSHHostChannel.absolute``). Nothing is expanded: ``~/x`` is
 ``/~/x``. Local paths are relative to the process's working directory.
 """
 
@@ -56,8 +56,8 @@ class Filesystem:
     following ``docker cp``.
 
     A relative sandbox path starts from ``/`` on sandboxes with an image (not
-    from the image's WORKDIR, as ``exec`` does), and from the SSH user's home
-    on image-less ones. Nothing is expanded: ``~/x`` means ``/~/x``. Local
+    from the image's WORKDIR, as ``exec`` does), and from the default user's
+    home on image-less ones. Nothing is expanded: ``~/x`` means ``/~/x``. Local
     paths are relative to this process's working directory.
     """
 

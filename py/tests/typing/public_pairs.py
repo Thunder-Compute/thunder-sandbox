@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from typing_extensions import assert_type
 
 import thunder_sandbox as thunder
@@ -38,6 +40,10 @@ def blocking(client: thunder.Client) -> None:
     assert_type(client.list_workspaces(), list[Workspace])
     sandbox.filesystem.upload("x", "/x", contents_only=True, timeout_sec=5.0)
     sandbox.network.update_policy(block_network=True)
+    credential = sandbox.network.ssh_credential()
+    assert_type(credential, thunder.SSHCredential)
+    assert_type(credential.identity_file, Path)
+    sandbox.ssh_command  # type: ignore[attr-defined]
     with client:
         pass
     sandbox.exec("ls", timout_sec=1)  # type: ignore[call-overload]
@@ -73,5 +79,6 @@ async def awaitable(client: thunder.Client) -> None:
     async for found in thunder.Sandbox.list_async():
         assert_type(found, thunder.Sandbox)
     await sandbox.filesystem.download_async("/x", "x")
+    assert_type(await sandbox.network.ssh_credential_async(), thunder.SSHCredential)
     async with client:
         pass

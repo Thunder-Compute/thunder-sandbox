@@ -15,7 +15,6 @@ from pathlib import Path, PurePosixPath
 import asyncssh
 
 from .._common.exceptions import SandboxFailedError
-from .._common.types import SSHConnection
 from ._jobs import container_job_directory, validate_job_id
 from ._ssh import RetryableSSHOperationError
 from ._transfer import (
@@ -29,8 +28,6 @@ from ._transfer import (
 _CONTAINER_NAME = "thunder-sandbox"
 _CONTAINER_BUSYBOX = "/busybox"
 
-def _known_host_name(ssh: SSHConnection) -> str:
-    return ssh.host if ssh.port == 22 else f"[{ssh.host}]:{ssh.port}"
 # Host keys are remembered only for the life of this process. A sandbox is
 # short-lived and nothing verifies the key on the first connection, so a file
 # would add staleness and an unwritable-home failure mode without buying any

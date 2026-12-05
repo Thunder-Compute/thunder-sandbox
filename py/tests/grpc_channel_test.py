@@ -4,14 +4,17 @@ token's lifetime and the gateway connection's."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from thunder_sandbox._common.exceptions import SandboxFailedError
-from thunder_sandbox.channels.spec import ExecState, ExecStatus, ExitReason
+from thunder_sandbox._common.exceptions import SandboxFailedError, ServiceUnavailableError
+from thunder_sandbox.channels.spec import ExecState, ExecStatus, ExitReason, UploadRequest
 
 try:
     import grpc
@@ -173,22 +176,6 @@ class TokenTest(unittest.IsolatedAsyncioTestCase):
                 kept = await self.lifetime(expires_in)
                 self.assertEqual(kept, direct._SKEWED_TOKEN_LIFETIME_SEC - direct.TOKEN_REFRESH_MARGIN_SEC)
 
-    async def test_fetching_a_token_checks_the_ssh_certificate(self) -> None:
-        # ssh_command's certificate stays valid while the sandbox is in use.
-        assert direct is not None
-        client = mock.Mock()
-        client._request = mock.AsyncMock(return_value={
-            "token": "t", "expiresAt": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(),
-        })
-        store = client._credentials_for.return_value
-        store.ensure = mock.AsyncMock()
-        channel = direct.GRPCChannel(client, lambda: mock.Mock(id="sbx-1", workspace_id="w"))
-        await channel._tokens.get()
-        assert channel._ssh_renewal is not None
-        await channel._ssh_renewal
-        client._credentials_for.assert_called_once_with("w")
-        store.ensure.assert_awaited_once_with(client)
-
 
 def rpc_error(code: Any) -> Any:
     assert direct is not None
@@ -239,6 +226,26 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         assert direct is not None
         with self.assertRaisesRegex(direct._GatewayUnavailable, "may still be starting"):
             await self.select(None, False)
+
+    async def listing(self, error: Exception) -> Any:
+        assert direct is not None
+        client = mock.Mock()
+        client._request = mock.AsyncMock(side_effect=error)
+        channel = direct.GRPCChannel(client, lambda: mock.Mock(id="sbx-1"))
+        return await channel._select()
+
+    async def test_no_gateway_ready_at_the_api_is_retried(self) -> None:
+        assert direct is not None
+        error = ServiceUnavailableError("none", code="sandbox_gateway_unavailable", status=503)
+        with self.assertRaises(direct._GatewayUnavailable) as caught:
+            await self.listing(error)
+        self.assertIs(caught.exception.__cause__, error)
+
+    async def test_another_outage_at_the_api_is_raised_as_it_came(self) -> None:
+        error = ServiceUnavailableError("busy", code="service_unavailable", status=503)
+        with self.assertRaises(ServiceUnavailableError) as caught:
+            await self.listing(error)
+        self.assertIs(caught.exception, error)
 
 
 @needs_grpc
@@ -293,6 +300,98 @@ class WatchTest(unittest.IsolatedAsyncioTestCase):
         channel, connection = await self.watched(C.READY, C.SHUTDOWN)
         self.assertIs(channel._connection, connection)
         self.assertFalse(connection.dropped)
+
+
+class FakeDownload:
+    """A Download call: its chunks, and ``cancel``."""
+
+    def __init__(self, chunks: list[Any]) -> None:
+        self._chunks = chunks
+
+    def __aiter__(self) -> Any:
+        return self._iterate()
+
+    async def _iterate(self) -> Any:
+        for chunk in self._chunks:
+            yield chunk
+
+    def cancel(self) -> None:
+        pass
+
+
+def transfer_channel(connection: Any) -> Any:
+    """A gRPC channel whose every call goes to ``connection``."""
+    assert direct is not None
+    channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+
+    @contextlib.asynccontextmanager
+    async def using() -> Any:
+        yield connection, ()
+
+    channel._using = using  # type: ignore[method-assign]
+    return channel
+
+
+@needs_grpc
+class TransferSizeTest(unittest.IsolatedAsyncioTestCase):
+    """An upload states its stream's length; a download's reported length is
+    checked against what arrives."""
+
+    async def test_an_upload_states_the_length_of_the_stream_it_sends(self) -> None:
+        assert direct is not None
+        received: list[Any] = []
+
+        async def upload(messages: Any, *, metadata: Any) -> Any:
+            received.extend([message async for message in messages])
+            return pb.UploadResponse(done=True, path=b"/dst/src")
+
+        connection = mock.Mock()
+        connection.sandbox.Upload = upload
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root, "src")
+            source.mkdir()
+            (source / "file").write_bytes(b"x" * 5000)
+            await transfer_channel(connection).upload(UploadRequest(source, "/dst"))
+        opening, *chunks = received
+        self.assertTrue(opening.request.HasField("size"))
+        self.assertEqual(opening.request.size, sum(len(m.chunk.data) for m in chunks))
+        self.assertTrue(chunks[-1].chunk.eof)
+
+    async def receive(self, *chunks: tuple[int, bytes, bool, int | None]) -> bytes:
+        def chunk(offset: int, data: bytes, eof: bool, size: int | None) -> Any:
+            message = pb.TransferChunk(offset=offset, data=data, eof=eof)
+            if size is not None:
+                message.size = size
+            return message
+
+        connection = mock.Mock()
+        connection.sandbox.Download = mock.Mock(
+            return_value=FakeDownload([chunk(*c) for c in chunks])
+        )
+        spool = io.BytesIO()
+        await transfer_channel(connection)._receive("/src", False, spool, "download")
+        return spool.getvalue()
+
+    async def test_a_length_reported_late_is_met(self) -> None:
+        data = await self.receive((0, b"abc", False, None), (3, b"de", False, 5), (5, b"", True, 5))
+        self.assertEqual(data, b"abcde")
+
+    async def test_a_sandbox_reporting_no_length_is_trusted_as_before(self) -> None:
+        data = await self.receive((0, b"abc", False, None), (3, b"", True, None))
+        self.assertEqual(data, b"abc")
+
+    async def test_a_stream_ending_short_of_its_length_fails(self) -> None:
+        with self.assertRaisesRegex(SandboxFailedError, "at byte 3 of the 5"):
+            await self.receive((0, b"abc", False, 5), (3, b"", True, 5))
+
+    async def test_a_stream_running_past_its_length_fails(self) -> None:
+        with self.assertRaisesRegex(SandboxFailedError, "more than the 2 bytes"):
+            await self.receive((0, b"abc", True, 2))
+
+    async def test_a_length_that_changes_fails(self) -> None:
+        with self.assertRaisesRegex(SandboxFailedError, "as 5, then 6"):
+            await self.receive((0, b"abc", False, 5), (3, b"de", True, 6))
+
 
 
 if __name__ == "__main__":

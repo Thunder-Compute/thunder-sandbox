@@ -50,6 +50,7 @@ def table(request_type: type, **rules: Rule) -> dict[str, Rule]:
 
 class FakeChannel(ExecutionChannel):
     name = "fake"
+    kind = "a fake sandbox"
     exec_support = table(
         ExecRequest,
         umask=Fixed(0o022),

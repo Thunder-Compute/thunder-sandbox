@@ -203,8 +203,12 @@ class TunnelHandle(abc.ABC):
 class ExecutionChannel(abc.ABC):
     """Runs processes in, and moves files to and from, one sandbox."""
 
-    #: Short name used in error messages, such as "ssh" or "ssh-docker".
+    #: Short identifier, such as "grpc" or "ssh-docker". Internal: messages
+    #: name the kind of sandbox instead (``kind``).
     name: ClassVar[str]
+    #: The kind of sandbox this channel reaches, as error messages name it,
+    #: such as "a VM-root sandbox".
+    kind: ClassVar[str]
     exec_support: ClassVar[SupportTable]
     upload_support: ClassVar[SupportTable]
     download_support: ClassVar[SupportTable]
@@ -215,6 +219,9 @@ class ExecutionChannel(abc.ABC):
         # for abstract methods directly.
         if any(getattr(getattr(cls, name, None), "__isabstractmethod__", False) for name in dir(cls)):
             return  # An intermediate base; its concrete subclasses are checked.
+        for attribute in ("name", "kind"):
+            if not isinstance(getattr(cls, attribute, None), str):
+                raise TypeError(f"{cls.__name__} must set {attribute}")
         for request_type, attribute in _TABLES:
             _check_table_covers(cls, request_type, getattr(cls, attribute))
 
@@ -254,13 +261,13 @@ class ExecutionChannel(abc.ABC):
     async def metrics(self) -> SandboxMetrics:
         """A sample of the sandbox's resource use. Only the gRPC channel
         reports it; other channels raise ``UnsupportedFeatureError``."""
-        raise UnsupportedFeatureError(f"a sandbox on the {self.name} channel doesn't report metrics")
+        raise UnsupportedFeatureError(f"{self.kind} doesn't report metrics")
 
     async def open_tunnel(self, port: int) -> TunnelHandle:
         """A new tunnel to TCP ``port`` in the sandbox, once it is connected.
         Only the gRPC channel opens tunnels; other channels raise
         ``UnsupportedFeatureError``."""
-        raise UnsupportedFeatureError(f"a sandbox on the {self.name} channel can't open tunnels")
+        raise UnsupportedFeatureError(f"{self.kind} can't open tunnels")
 
     @abc.abstractmethod
     async def after_network_policy_change(self) -> None:
@@ -287,7 +294,7 @@ class ExecutionChannel(abc.ABC):
     async def _attach_image_command(self) -> ExecHandle:
         # Only VM and timing-sensitive sandboxes record a command, and a channel
         # that reaches them overrides this; the rest have none.
-        raise NotFoundError(f"a sandbox on the {self.name} channel has no image command")
+        raise NotFoundError(f"{self.kind} has no image command")
 
     @abc.abstractmethod
     async def _upload(self, request: UploadRequest) -> TransferResult: ...
@@ -325,11 +332,11 @@ class ExecutionChannel(abc.ABC):
             if value == rule.value:
                 return
             raise UnsupportedFeatureError(
-                f"the {self.name} channel only supports {path}={rule.value!r}, got {value!r}"
+                f"{self.kind} only supports {path}={rule.value!r}, got {value!r}"
             )
         assert isinstance(rule, Unsupported), rule
         raise UnsupportedFeatureError(
-            f"the {self.name} channel does not support {path}"
+            f"{self.kind} does not support {path}"
             + (f": {rule.reason}" if rule.reason else "")
         )
 

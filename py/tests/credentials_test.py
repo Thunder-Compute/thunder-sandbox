@@ -18,7 +18,10 @@ from thunder_sandbox import _credentials
 from thunder_sandbox._common.config import ThunderPaths
 from thunder_sandbox._common.exceptions import AuthenticationError
 from thunder_sandbox._common.timestamps import parse_time
+from thunder_sandbox._common.types import MAIN_WORKSPACE_ID
 from thunder_sandbox._credentials import CredentialStore
+
+MAIN = MAIN_WORKSPACE_ID
 
 
 class ParseTimeTest(unittest.TestCase):
@@ -102,11 +105,11 @@ class CredentialStoreTest(unittest.IsolatedAsyncioTestCase):
         client = FakeClient()
         await self.store().ensure(client)  # type: ignore[arg-type]
         other = asyncssh.generate_private_key("ssh-ed25519")
-        self.paths.ssh_certificate.write_text(certificate_for(other) + "\n")
+        _credentials.certificate_path(self.paths, MAIN).write_text(certificate_for(other) + "\n")
         credential = await self.store().ensure(client)  # type: ignore[arg-type]
         self.assertEqual(len(client.requests), 2)
         asyncssh.load_keypairs([(credential.key, credential.certificate)])
-        cached = self.paths.ssh_key.read_bytes()
+        cached = _credentials.key_path(self.paths).read_bytes()
         self.assertEqual(asyncssh.import_private_key(cached).export_public_key(),
                          credential.key.export_public_key())
         # And the cache now holds the matching pair.
@@ -114,14 +117,14 @@ class CredentialStoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(client.requests), 2)
 
     async def test_cache_files_are_private_and_complete(self) -> None:
-        self.paths.sandbox_keys.mkdir(mode=0o755)
-        self.paths.sandbox_keys.chmod(0o755)
+        _credentials.key_directory(self.paths).mkdir(mode=0o755)
+        _credentials.key_directory(self.paths).chmod(0o755)
         await self.store().ensure(FakeClient())  # type: ignore[arg-type]
-        self.assertEqual(stat.S_IMODE(self.paths.sandbox_keys.stat().st_mode), 0o700)
-        for path in (self.paths.ssh_key, self.paths.ssh_certificate, self.paths.ssh_certificate_meta):
+        self.assertEqual(stat.S_IMODE(_credentials.key_directory(self.paths).stat().st_mode), 0o700)
+        for path in (_credentials.key_path(self.paths), _credentials.certificate_path(self.paths, MAIN), _credentials.certificate_meta_path(self.paths, MAIN)):
             with self.subTest(path=path.name):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        self.assertEqual(sorted(p.name for p in self.paths.sandbox_keys.iterdir()),
+        self.assertEqual(sorted(p.name for p in _credentials.key_directory(self.paths).iterdir()),
                          ["id_ed25519", "id_ed25519-cert.json", "id_ed25519-cert.pub"])
 
     async def test_an_unwritable_home_still_connects(self) -> None:

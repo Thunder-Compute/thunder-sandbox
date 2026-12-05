@@ -382,6 +382,11 @@ message UploadRequest {
     uint32 group_id = 8;
     string group_name = 9;
   }
+  // The length in bytes of the whole tar stream the chunks carry. A chunk
+  // past it, or an eof anywhere but at it, is refused. Unset: not known
+  // when the upload began (only clients from before it was added leave it
+  // unset).
+  optional uint64 size = 10;
 }
 
 // One message of an Upload call: the UploadRequest first, then the chunks,
@@ -425,6 +430,13 @@ message TransferChunk {
   uint64 offset = 3;
   bytes data = 4;
   bool eof = 5;
+  // A download's chunks only: the length in bytes of the whole tar stream,
+  // set on every chunk sent once the sandbox knows it (the stream is sent
+  // while it is still being written, so the first chunks may lack it), and
+  // always on the chunk with eof. It is exact: never an estimate, and the
+  // same on every chunk of a transfer_id. Unset on an upload's chunks, whose
+  // length is UploadRequest's size.
+  optional uint64 size = 6;
 }
 
 // ============================================================ metrics

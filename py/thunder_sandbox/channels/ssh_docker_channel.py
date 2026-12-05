@@ -42,6 +42,7 @@ class SSHDockerChannel(_SSHChannelBase):
     """
 
     name = "ssh-docker"
+    kind = "a container sandbox from before SDK 1.0"
     _container = _CONTAINER_NAME
     OWNER = "uploads are owned by root (0:0)"
     exec_support: ClassVar = {

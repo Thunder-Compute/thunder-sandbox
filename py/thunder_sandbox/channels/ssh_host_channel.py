@@ -17,7 +17,7 @@ from .spec import (
     ExecRequest,
 )
 
-_SSH_USER_ONLY = "a sandbox without an image runs commands as its SSH user"
+_SSH_USER_ONLY = "a sandbox without an image runs commands as its default user"
 
 
 class SSHHostChannel(_SSHChannelBase):
@@ -42,8 +42,9 @@ class SSHHostChannel(_SSHChannelBase):
     """
 
     name = "ssh-host"
+    kind = "a sandbox without an image"
     _home: str | None = None
-    OWNER = "uploads are owned by the SSH user"
+    OWNER = "uploads are owned by the default user"
     exec_support: ClassVar = {
         "workdir": SUPPORTED,
         "env": SUPPORTED,
