@@ -95,6 +95,9 @@ class Sandbox:
         self._client = client
         self._info = info
         self._channel: ExecutionChannel | None = None
+        # The kind chosen first, which a replacement after _close_connection
+        # keeps: by then gateway_enabled may be false (a finished sandbox).
+        self._channel_kind: _ChannelType | None = None
         self.filesystem = Filesystem(self)
         self.network = Network(self)
 
@@ -969,8 +972,10 @@ class Sandbox:
             # Bounded by the sandbox's own startup, which ends ready or failed.
             await self._wait_for_startup(None)
         if self._channel is None:
+            if self._channel_kind is None:
+                self._channel_kind = _channel_type(self._info)
             # A callable, so the channel sees the info a refresh replaces.
-            self._channel = _channel_type(self._info)(self._client, lambda: self._info)
+            self._channel = self._channel_kind(self._client, lambda: self._info)
         return self._channel
 
     async def _close_connection(self) -> None:

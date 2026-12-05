@@ -75,6 +75,10 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(channel, GRPCChannel)
         sandbox._info = replace(READY_VM, status=SandboxStatus.FINISHED, timing_sensitive=True, gateway_enabled=False)
         self.assertIs(await sandbox._get_channel(), channel)
+        # terminate closes it; the replacement is still gRPC, though the
+        # finished sandbox no longer reports the gateway.
+        await sandbox._close_connection()
+        self.assertIsInstance(await sandbox._get_channel(), GRPCChannel)
 
     async def test_other_sandboxes_use_ssh(self) -> None:
         for info, kind in (
