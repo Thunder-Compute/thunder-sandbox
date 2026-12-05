@@ -963,14 +963,33 @@ class Sandbox:
           daemon beside its SSH server), else SSH as root in the sandbox's
           own environment. ``gateway_enabled`` is known only once the
           sandbox is ready, and neither channel reaches it before then, so
-          a call made earlier waits for the sandbox's startup to end first.
+          a call made earlier waits for the sandbox's startup to end first,
+          for up to ``CHANNEL_STARTUP_TIMEOUT_SECONDS``: a queued sandbox
+          has no scheduling timeout of its own. It raises
+          ``SandboxTimeoutError`` if the sandbox is still starting then, and
+          ``SandboxFailedError`` if startup ended other than ready; neither
+          chooses a channel, so a later call chooses again.
         - Of sandboxes from before SDK 1.0, one with an image runs it as a
           container in its VM (SSH-Docker), and one without runs on the VM
           itself (SSH-Host).
         """
-        if self._channel is None and self._info.timing_sensitive and self._info.status is SandboxStatus.CREATED:
-            # Bounded by the sandbox's own startup, which ends ready or failed.
-            await self._wait_for_startup(None)
+        if (
+            self._channel is None
+            and self._channel_kind is None
+            and self._info.timing_sensitive
+            and self._info.status is SandboxStatus.CREATED
+        ):
+            timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS
+            if not await self._wait_for_startup(time.monotonic() + timeout_sec):
+                raise SandboxTimeoutError(
+                    f"sandbox {self.id} did not become ready within {timeout_sec:g} "
+                    "seconds; wait_until_ready waits longer"
+                )
+            if self._info.status is not SandboxStatus.READY:
+                raise SandboxFailedError(
+                    f"sandbox {self.id} did not become ready (status: {self._info.status.value})"
+                    + (f": {self._info.failure}" if self._info.failure else "")
+                )
         if self._channel is None:
             if self._channel_kind is None:
                 self._channel_kind = _channel_type(self._info)
@@ -1232,6 +1251,9 @@ _START_NOT_RECORDED_CODES = frozenset({
 # start, so that it can be stopped: the API stops a sandbox that is still
 # starting only once it has started, unless it was queued.
 CREATE_CLEANUP_TIMEOUT_SECONDS = 300.0
+# How long a call to a timing-sensitive sandbox that is still starting waits
+# for it to become ready before choosing its channel.
+CHANNEL_STARTUP_TIMEOUT_SECONDS = 300.0
 # The longest lifetime the API accepts, in seconds (about 136 years).
 MAX_TIMEOUT_SEC = 0xFFFFFFFF
 # GPUs a sandbox can have, for any GPU type.

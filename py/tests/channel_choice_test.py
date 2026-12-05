@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from thunder_sandbox import Sandbox
+from thunder_sandbox._common.exceptions import SandboxFailedError, SandboxTimeoutError
 from thunder_sandbox._common.types import (
     InternetAccess,
     NetworkPolicy,
@@ -71,7 +72,9 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup) as waited:
             channel = await sandbox._get_channel()
-        waited.assert_awaited_once_with(None)
+        waited.assert_awaited_once()
+        (deadline,) = waited.await_args.args
+        self.assertIsNotNone(deadline)
         self.assertIsInstance(channel, GRPCChannel)
         sandbox._info = replace(READY_VM, status=SandboxStatus.FINISHED, timing_sensitive=True, gateway_enabled=False)
         self.assertIs(await sandbox._get_channel(), channel)
@@ -79,6 +82,43 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
         # finished sandbox no longer reports the gateway.
         await sandbox._close_connection()
         self.assertIsInstance(await sandbox._get_channel(), GRPCChannel)
+
+    async def test_a_timing_sensitive_sandbox_still_starting_times_out(self) -> None:
+        # A queued sandbox has no scheduling timeout, so the wait has its own.
+        sandbox = self.sandbox(
+            status=SandboxStatus.CREATED, timing_sensitive=True, gateway_enabled=False, queued=True
+        )
+        with mock.patch.object(sandbox, "_wait_for_startup", return_value=False):
+            with self.assertRaises(SandboxTimeoutError):
+                await sandbox._get_channel()
+        self.assertIsNone(sandbox._channel)
+        self.assertIsNone(sandbox._channel_kind)
+
+    async def test_a_timing_sensitive_sandbox_that_never_became_ready_fails(self) -> None:
+        # Startup ended failed or finished: raise its failure, choose nothing.
+        for status, failure in (
+            (SandboxStatus.FAILED, "image pull failed"),
+            (SandboxStatus.FINISHED, None),
+        ):
+            with self.subTest(status=status):
+                sandbox = self.sandbox(
+                    status=SandboxStatus.CREATED, timing_sensitive=True, gateway_enabled=False
+                )
+
+                async def startup(deadline: float | None) -> bool:
+                    sandbox._info = replace(
+                        sandbox._info, status=status, failure=failure, gateway_enabled=False
+                    )
+                    return True
+
+                with mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
+                    with self.assertRaises(SandboxFailedError) as raised:
+                        await sandbox._get_channel()
+                self.assertIn(status.value, str(raised.exception))
+                if failure:
+                    self.assertIn(failure, str(raised.exception))
+                self.assertIsNone(sandbox._channel)
+                self.assertIsNone(sandbox._channel_kind)
 
     async def test_other_sandboxes_use_ssh(self) -> None:
         for info, kind in (
