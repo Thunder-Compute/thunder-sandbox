@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 import unittest
 from collections import Counter
@@ -115,7 +116,7 @@ class ProbeTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_gateway_that_never_connects_is_unreachable(self) -> None:
         assert direct is not None
         connection = mock.Mock()
-        connection.channel.channel_ready = mock.AsyncMock(side_effect=TimeoutError)
+        connection.channel.channel_ready = mock.AsyncMock(side_effect=asyncio.TimeoutError)
         connection.channel.close = mock.AsyncMock()
         result = await self.channel()._probe(connection, ())  # type: ignore[attr-defined]
         self.assertIsNone(result)
