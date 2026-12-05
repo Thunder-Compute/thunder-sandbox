@@ -960,14 +960,34 @@ class Sandbox:
           daemon beside its SSH server), else SSH as root in the sandbox's
           own environment. ``gateway_enabled`` is known only once the
           sandbox is ready, and neither channel reaches it before then, so
-          a call made earlier waits for the sandbox's startup to end first.
+          a call made earlier waits for startup, for the same default
+          timeout as ``wait_until_ready``. A queued sandbox has no
+          scheduling timeout and its lifetime starts only once ready, so
+          that wait has its own deadline. A startup that ends failed or
+          finished raises ``SandboxFailedError`` with the failure the API
+          stored, and no channel is opened.
         - Of sandboxes from before SDK 1.0, one with an image runs it as a
           container in its VM (SSH-Docker), and one without runs on the VM
           itself (SSH-Host).
         """
         if self._channel is None and self._info.timing_sensitive and self._info.status is SandboxStatus.CREATED:
-            # Bounded by the sandbox's own startup, which ends ready or failed.
-            await self._wait_for_startup(None)
+            # gateway_enabled is known only once ready. A queued sandbox has
+            # no scheduling timeout and its lifetime starts only once ready,
+            # so an open-ended wait would hold the call forever.
+            deadline = time.monotonic() + CHANNEL_STARTUP_TIMEOUT_SECONDS
+            if not await self._wait_for_startup(deadline):
+                raise SandboxTimeoutError(
+                    f"sandbox {self.id} did not become ready within "
+                    f"{CHANNEL_STARTUP_TIMEOUT_SECONDS:g} seconds"
+                )
+        if self._channel is None and self._info.timing_sensitive and self.status.terminal:
+            # gateway_enabled is reported only while the sandbox is ready, so
+            # a failed or finished one has nothing to connect to. Raise the
+            # failure the API stored.
+            raise SandboxFailedError(
+                f"sandbox {self.id} did not become ready (status: {self.status.value})"
+                + (f": {self._info.failure}" if self._info.failure else "")
+            )
         if self._channel is None:
             # A callable, so the channel sees the info a refresh replaces.
             self._channel = _channel_type(self._info)(self._client, lambda: self._info)
@@ -1227,6 +1247,11 @@ _START_NOT_RECORDED_CODES = frozenset({
 # start, so that it can be stopped: the API stops a sandbox that is still
 # starting only once it has started, unless it was queued.
 CREATE_CLEANUP_TIMEOUT_SECONDS = 300.0
+# How long a call waits for a timing-sensitive sandbox still in ``created``
+# before choosing its channel: ``wait_until_ready``'s default. A queued
+# sandbox has no scheduling timeout, and its lifetime starts only once it
+# is ready, so this wait has a deadline of its own.
+CHANNEL_STARTUP_TIMEOUT_SECONDS = 300.0
 # The longest lifetime the API accepts, in seconds (about 136 years).
 MAX_TIMEOUT_SEC = 0xFFFFFFFF
 # GPUs a sandbox can have, for any GPU type.

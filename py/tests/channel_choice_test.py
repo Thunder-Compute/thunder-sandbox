@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest import mock
 
 from thunder_sandbox import Sandbox
+from thunder_sandbox._common.exceptions import SandboxFailedError, SandboxTimeoutError
 from thunder_sandbox._common.types import (
     InternetAccess,
     NetworkPolicy,
@@ -18,6 +20,7 @@ from thunder_sandbox._common.types import (
 from thunder_sandbox.channels.ssh_channel import SSHChannel
 from thunder_sandbox.channels.ssh_docker_channel import SSHDockerChannel
 from thunder_sandbox.channels.ssh_host_channel import SSHHostChannel
+from thunder_sandbox.sandbox import CHANNEL_STARTUP_TIMEOUT_SECONDS
 
 try:
     from thunder_sandbox.channels.grpc_channel import GRPCChannel
@@ -66,15 +69,84 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
         sandbox = self.sandbox(status=SandboxStatus.CREATED, timing_sensitive=True, gateway_enabled=False)
 
         async def startup(deadline: float | None) -> bool:
+            self.assertIsNotNone(deadline)
+            assert deadline is not None
+            self.assertAlmostEqual(
+                deadline - time.monotonic(), CHANNEL_STARTUP_TIMEOUT_SECONDS, delta=1.0
+            )
             sandbox._info = replace(READY_VM, timing_sensitive=True, gateway_enabled=True)
             return True
 
         with mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup) as waited:
             channel = await sandbox._get_channel()
-        waited.assert_awaited_once_with(None)
+        waited.assert_awaited_once()
         self.assertIsInstance(channel, GRPCChannel)
         sandbox._info = replace(READY_VM, status=SandboxStatus.FINISHED, timing_sensitive=True, gateway_enabled=False)
         self.assertIs(await sandbox._get_channel(), channel)
+
+    async def test_a_queued_timing_sensitive_startup_wait_is_bounded(self) -> None:
+        # queue=True has no scheduling timeout, and the lifetime starts only
+        # once the sandbox is ready, so a call must not wait until CREATED ends.
+        sandbox = self.sandbox(
+            status=SandboxStatus.CREATED, timing_sensitive=True, gateway_enabled=False, queued=True,
+        )
+
+        async def startup(deadline: float | None) -> bool:
+            self.assertIsNotNone(deadline)
+            assert deadline is not None
+            self.assertAlmostEqual(
+                deadline - time.monotonic(), CHANNEL_STARTUP_TIMEOUT_SECONDS, delta=1.0
+            )
+            return False
+
+        with mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup) as waited:
+            with self.assertRaisesRegex(SandboxTimeoutError, "did not become ready within 300 seconds"):
+                await sandbox._get_channel()
+            with self.assertRaises(SandboxTimeoutError):
+                await sandbox._get_channel()
+        self.assertEqual(waited.await_count, 2)
+        self.assertIsNone(sandbox._channel)
+
+    async def test_a_failed_timing_sensitive_startup_does_not_open_ssh(self) -> None:
+        for status, failure in (
+            (SandboxStatus.FAILED, "image pull failed"),
+            (SandboxStatus.FINISHED, None),
+        ):
+            with self.subTest(status=status):
+                sandbox = self.sandbox(
+                    status=SandboxStatus.CREATED, timing_sensitive=True, gateway_enabled=False,
+                )
+
+                async def startup(
+                    deadline: float | None,
+                    status: SandboxStatus = status,
+                    failure: str | None = failure,
+                ) -> bool:
+                    sandbox._info = replace(sandbox._info, status=status, failure=failure)
+                    return True
+
+                with mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
+                    with self.assertRaises(SandboxFailedError) as caught:
+                        await sandbox._get_channel()
+                message = str(caught.exception)
+                self.assertIn(f"status: {status.value}", message)
+                if failure:
+                    self.assertIn(failure, message)
+                self.assertIsNone(sandbox._channel)
+                # The failure stays the answer: a later call must not cache SSH.
+                with self.assertRaises(SandboxFailedError):
+                    await sandbox._get_channel()
+                self.assertIsNone(sandbox._channel)
+
+    async def test_a_timing_sensitive_sandbox_that_already_failed_does_not_open_ssh(self) -> None:
+        sandbox = self.sandbox(
+            status=SandboxStatus.FAILED, timing_sensitive=True, gateway_enabled=False, failure="gone",
+        )
+        with mock.patch.object(sandbox, "_wait_for_startup", new=mock.AsyncMock()) as waited:
+            with self.assertRaisesRegex(SandboxFailedError, "gone"):
+                await sandbox._get_channel()
+        waited.assert_not_awaited()
+        self.assertIsNone(sandbox._channel)
 
     async def test_other_sandboxes_use_ssh(self) -> None:
         for info, kind in (
