@@ -127,14 +127,12 @@ class Sandbox:
         _gated_features: Mapping[str, object] | None = None,
     ) -> Sandbox:
         """Awaitable form of ``create``."""
-        # Every create resolves its image with
-        # ``client._resolve_image(timing_sensitive=...)``, which gets the
-        # image in the form this sandbox boots. Resolving happens on every
-        # create, never cached: a resolved image may be removed once no
-        # sandbox uses it. The start sends ``image_id`` and the command
-        # overrides as given (see ``_command_fields``); the API merges them
-        # into the image's config for this sandbox. ``Sandbox.vm`` reads what
-        # the API reports actually started.
+        # The start names the image by its source (``build``): Thunder builds
+        # or imports it in the form this sandbox boots while the sandbox holds
+        # its place, or starts at once from the organization's earlier build.
+        # The command overrides go as given (see ``_command_fields``); the API
+        # merges them into the image's config once it is known.
+        # ``Sandbox.vm`` reads what the API reports actually started.
         restart = _validate_create(
             image=image, entrypoint=entrypoint, cmd=cmd, workdir=workdir,
             restart=restart, name=name, env=env, timeout_sec=timeout_sec,
@@ -157,13 +155,8 @@ class Sandbox:
                 else {}
             ),
         }
-        resolved_image = (
-            await resolved_client._resolve_image(
-                image, _gated_features=_gated_features, spec=spec, queue=queue,
-                workspace=workspace_id, timing_sensitive=timing_sensitive,
-            )
-            if image is not None
-            else None
+        build, context = (
+            await resolved_client._sandbox_build(image) if image is not None else (None, None)
         )
         internet_access, cidrs, domains = _network_policy_request(
             block_network, outbound_cidr_allowlist, outbound_domain_allowlist
@@ -187,7 +180,7 @@ class Sandbox:
             **({"timing_sensitive": True} if timing_sensitive else {}),
             **({"gatedFeatures": dict(_gated_features)} if _gated_features is not None else {}),
             **({"name": name} if name is not None else {}),
-            **({"image_id": resolved_image.id} if resolved_image is not None else {}),
+            **({"build": build} if build is not None else {}),
             **_command_fields(entrypoint, cmd, workdir, restart),
         }
         sandbox_id: str | None = None
@@ -196,6 +189,19 @@ class Sandbox:
             sandbox_id = str(response.get("id") or "")
             if not sandbox_id:
                 raise SandboxFailedError("Thunder did not return a sandbox ID")
+            if build is not None:
+                started_build = response.get("build")
+                if not isinstance(started_build, dict):
+                    # An API from before builds ignores the field and starts a
+                    # sandbox without the image; it is stopped below.
+                    raise SandboxFailedError(
+                        "this Thunder API cannot start a sandbox from an image yet"
+                    )
+                upload = started_build.get("upload")
+                if upload is not None:
+                    if not isinstance(upload, dict) or context is None:
+                        raise ConnectionError("Thunder returned an invalid build context upload")
+                    await resolved_client._upload_build_context(context, upload)
             sandbox = await Sandbox.from_id_async(sandbox_id, client=resolved_client)
             # An API from before workspaces ignores the selector and starts the
             # sandbox in main. Stop it (below) rather than leave it where the
@@ -211,6 +217,9 @@ class Sandbox:
                 with suppress(BaseException):
                     await _stop_unwanted_sandbox(resolved_client, sandbox_id)
             raise
+        finally:
+            if context is not None:
+                await asyncio.to_thread(context.close)
 
     @staticmethod
     def create(
@@ -242,8 +251,13 @@ class Sandbox:
         It may still be starting, or queued: ``wait_until_ready`` waits.
         Every sandbox boots its image as a VM, unless ``timing_sensitive``.
 
-        - ``image``: an ``Image`` recipe, resolved by Thunder on every create
-          (built or imported in ``workspace``, at once if already built).
+        - ``image``: an ``Image`` recipe. The sandbox starts at once and, with
+          status ``BUILDING``, counts against the sandbox limit and holds its
+          capacity while Thunder builds or imports the image for it, unless
+          the organization already has it; then it boots. Sandboxes started
+          from the same source share one build, and a Dockerfile's context is
+          uploaded only when Thunder doesn't have that exact context yet. A
+          failed build fails the sandbox. The image is listed in ``workspace``.
           Default: Thunder's base Ubuntu image. To boot as a VM, the image
           runs its own systemd as PID 1, so it must be Debian, Ubuntu,
           Fedora, CentOS Stream, Rocky Linux, AlmaLinux, Arch Linux or
@@ -281,8 +295,7 @@ class Sandbox:
           of as a VM, with physical GPUs passed through to it rather than
           virtualized, so GPU timing matches bare metal. Requires ``image``.
           Where Thunder doesn't offer it, the API refuses it.
-        - ``queue``: wait for capacity without a scheduling timeout. It also
-          admits the image build without a capacity check.
+        - ``queue``: wait for capacity without a scheduling timeout.
         - ``block_network``, ``outbound_cidr_allowlist``,
           ``outbound_domain_allowlist``: the outbound policy, exactly as
           ``network.update_policy`` takes it.
@@ -415,6 +428,8 @@ class Sandbox:
     async def wait_until_ready_async(self, *, timeout_sec: float | None = 300) -> Sandbox:
         """Awaitable form of ``wait_until_ready``."""
         check_seconds(timeout_sec, "timeout_sec")
+        if self.status == SandboxStatus.BUILDING:
+            await self._wait_until_built()
         deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
         if not await self._wait_for_startup(deadline):
             raise SandboxTimeoutError(
@@ -422,13 +437,20 @@ class Sandbox:
             )
         if self.status == SandboxStatus.READY:
             return self
+        # A failed image build, among other failures, says why on the sandbox.
+        code, failure = self._info.failure_code, self._info.failure
         raise SandboxFailedError(
             f"sandbox {self.id} did not become ready (status: {self.status.value})"
-            + (f": {self._info.failure}" if self._info.failure else "")
+            + (f": [{code}] {failure}" if code and failure else f": {failure}" if failure else ""),
+            code=code or None,
         )
 
     def wait_until_ready(self, *, timeout_sec: float | None = 300) -> Sandbox:
-        """Wait for the sandbox to start, without checking application health."""
+        """Wait for the sandbox to start, without checking application health.
+
+        A sandbox still building its image waits for the build first, which
+        Thunder bounds and which fails the sandbox if it fails;
+        ``timeout_sec`` then applies to booting."""
         return bridge().run(self.wait_until_ready_async(timeout_sec=timeout_sec))
 
     @on_bridge
@@ -481,7 +503,9 @@ class Sandbox:
             except ConflictError as exc:
                 # A queued sandbox can be stopped before it is ready. Wait for
                 # startup only when the API says the stop needs it.
-                if exc.code != "sandbox_not_ready" or self.status != SandboxStatus.CREATED:
+                if exc.code != "sandbox_not_ready" or self.status not in (
+                    SandboxStatus.CREATED, SandboxStatus.BUILDING
+                ):
                     raise
                 if not await self._wait_for_startup(deadline):
                     raise SandboxTimeoutError(
@@ -911,8 +935,12 @@ class Sandbox:
         self, *, text: bool = True
     ) -> ImageCommand[str] | ImageCommand[bytes] | None:
         """Awaitable form of ``get_command``."""
+        # Fixed at create, so the info already read says whether there is one,
+        # except while the image builds: the command is worked out from the
+        # image's configuration once it is built.
+        if self.status == SandboxStatus.BUILDING:
+            await self._wait_until_built()
         info = self._info
-        # Fixed at create, so the info already read says whether there is one.
         if info.restart is None or not (info.entrypoint or info.cmd):
             return None
         channel = await self._get_channel()
@@ -994,6 +1022,24 @@ class Sandbox:
             return False, started, exc.retry_after
         return True, None, None
 
+    async def _wait_until_built(self) -> None:
+        """Read the sandbox until the image it was started on is built.
+
+        Thunder bounds the build (its upload window and the build's own
+        deadline) and fails the sandbox when the build fails, so this has no
+        deadline of its own; an API outage is ridden out as the other waits
+        do."""
+        failing_since: float | None = None
+        delay = 1.0
+        while True:
+            refreshed, failing_since, retry_after = await self._refresh_while_waiting(
+                None, failing_since
+            )
+            if refreshed and self.status != SandboxStatus.BUILDING:
+                return
+            await _sleep_until_next_poll(None, delay, retry_after)
+            delay = min(5.0, delay * 2.0)
+
     async def _wait_for_startup(self, deadline: float | None) -> bool:
         """Read the sandbox until it has left ``created``.
 
@@ -1044,7 +1090,7 @@ class Sandbox:
                 delay = min(5.0, delay * 2.0)
             else:
                 failing_since = None
-                if self.status != SandboxStatus.CREATED:
+                if self.status not in (SandboxStatus.CREATED, SandboxStatus.BUILDING):
                     return True
                 if expired():
                     return False

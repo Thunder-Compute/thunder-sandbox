@@ -8,12 +8,10 @@ import math
 import os
 import threading
 import time
-from collections.abc import Mapping
-from datetime import datetime, timezone
+from collections.abc import AsyncGenerator, Mapping
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-import asyncssh
 
 from ._common.config import WORKSPACE_ENV_VAR, ClientConfig
 from ._common.exceptions import (
@@ -39,7 +37,7 @@ from ._credentials import CredentialStore
 from ._sync import AsyncBridge, bridge, on_bridge
 
 if TYPE_CHECKING:
-    from .image import Image, _CanonicalBuildContext, _ResolvedImage
+    from .image import Image, _CanonicalBuildContext
 
 USER_AGENT = f"thunder-python-sdk/{__version__}"
 
@@ -68,20 +66,6 @@ IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 # retry_after: the caller decides whether it waits that long.
 BUSY_RETRY_DELAYS = (1.0, 2.0, 4.0)
 BUSY_RETRY_MAX_WAIT_SECONDS = 10.0
-
-# An image is polled after 1 second, then twice as long each time, up to
-# this: every create waiting on an image polls, against one rate limit for the
-# whole organization.
-IMAGE_POLL_MAX_DELAY_SECONDS = 5.0
-# How long polling an image may keep failing before its error is raised.
-IMAGE_POLL_OUTAGE_SECONDS = 120.0
-
-# The build-context upload's SSH connection, as the sandbox channels connect:
-# a connection that stalls fails, and is retried, instead of waiting out the
-# upload's window.
-UPLOAD_CONNECT_TIMEOUT_SECONDS = 15.0
-UPLOAD_KEEPALIVE_INTERVAL_SECONDS = 15
-UPLOAD_KEEPALIVE_COUNT_MAX = 4
 
 _ERROR_CODES: dict[str, type[ThunderError]] = {
     "sandbox_capacity_unavailable": CapacityError,
@@ -529,374 +513,118 @@ class Client:
         """
         return bridge().run(self.get_pricing_async())
 
-    async def _resolve_image(
-        self,
-        image: "Image",
-        *,
-        timeout_sec: float | None = 7200,
-        _gated_features: Mapping[str, object] | None = None,
-        spec: Mapping[str, object] | None = None,
-        queue: bool = False,
-        workspace: str | None = None,
-        timing_sensitive: bool = False,
-    ) -> "_ResolvedImage":
-        """Build or import ``image`` and wait until it is ready, for
-        ``Sandbox.create``, which calls it on every create. Internal: the
-        resolved image may be removed once no sandbox uses it, so it is never
-        kept.
+    async def _sandbox_build(
+        self, image: "Image"
+    ) -> "tuple[dict[str, object], _CanonicalBuildContext | None]":
+        """Describe ``image`` by its source, for a sandbox start's ``build``.
 
-        Thunder picks the image's form from the sandbox it is for: the VM
-        image, which boots as the whole VM with the image's own systemd as
-        PID 1, or with ``timing_sensitive`` the container image, which gVisor
-        runs. A form that doesn't match the sandbox is refused here.
-
-        READY means the image's configuration (ENTRYPOINT, CMD, WORKDIR) is
-        recorded too; until then Thunder reports it BUILDING. ``spec``
-        supplies the sandbox's resources for a capacity check that reserves
-        nothing; ``queue`` skips it. The image is listed in ``workspace`` (a
-        name or ID; default ``TNR_WORKSPACE``, else main), which takes the
-        developer role there. ``_gated_features`` is passed as is, without
-        ``vm``: the form always follows the sandbox.
+        Thunder builds or imports the image for the sandbox it starts, in the
+        form that sandbox boots (the VM image, or with ``timing_sensitive``
+        the container image), or starts it at once from the organization's
+        earlier build of the same source. A Dockerfile image's build context
+        is archived and hashed here; the caller uploads the archive if the
+        start asks for it, and then closes it.
         """
         from .image import Image, _create_canonical_build_context
 
         if not isinstance(image, Image):
             raise InvalidRequestError("image must be created with Image.from_*()")
-        if not isinstance(queue, bool):
-            raise InvalidRequestError("queue must be a boolean")
-        if not isinstance(timing_sensitive, bool):
-            raise InvalidRequestError("timing_sensitive must be a boolean")
-        if timeout_sec is not None and timeout_sec <= 0:
-            raise InvalidRequestError("image timeout_sec must be positive or None")
-        workspace_id = await self._resolve_workspace(workspace)
-        scope = {} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id}
-        deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
-        # Never "mode": the API derives the image's form from the SDK's
-        # version and timing_sensitive, and refuses one that disagrees.
-        mode_fields: dict[str, object] = {"sdkVersion": __version__}
-        if timing_sensitive:
-            mode_fields["timing_sensitive"] = True
-        build_features = None if _gated_features is None else dict(_gated_features)
-        gated_vm = build_features is not None and "vm" in build_features
-        if build_features is not None:
-            build_features.pop("vm", None)
-        if build_features is not None and (build_features or not gated_vm):
-            mode_fields["gatedFeatures"] = build_features
+        build: dict[str, object] = {}
+        if image._display_name is not None:
+            build["display_name"] = image._display_name
+        if image._source == "registry":
+            build["registry"] = {
+                "reference": image._registry_url,
+                **({"username": image._registry_username} if image._registry_username else {}),
+                **({"password": image._registry_password} if image._registry_password else {}),
+            }
+            return build, None
+        if image._context_directory is None:
+            raise InvalidRequestError("Dockerfile image has no build context")
+        context = await asyncio.to_thread(
+            _create_canonical_build_context,
+            image._context_directory,
+            self.config.paths.image_build_contexts,
+        )
+        dockerfile: dict[str, object] = {
+            "recipe_hash": context.recipe_hash,
+            "context_hash": context.context_hash,
+            "dockerfile_hash": context.dockerfile_hash,
+            "build_options_hash": context.build_options_hash,
+            "archive_bytes": context.archive_bytes,
+        }
+        if image._registry_host is not None:
+            dockerfile["registry_host"] = image._registry_host
+            dockerfile["registry_username"] = image._registry_username
+            dockerfile["registry_password"] = image._registry_password
+        build["dockerfile"] = dockerfile
+        return build, context
 
-        context = None
-        try:
-            if image._source == "registry":
-                request_body: dict[str, object] = {
-                    "reference": image._registry_url,
-                    "username": image._registry_username,
-                    "password": image._registry_password,
-                    **scope,
-                }
-                if image._display_name is not None:
-                    request_body["display_name"] = image._display_name
-                request_body.update(mode_fields)
-                if queue:
-                    request_body["queue"] = True
-                if spec is not None:
-                    request_body["spec"] = dict(spec)
-                response = await self._start_image(
-                    "/sandbox-images/from-registry",
-                    request_body,
-                    deadline=deadline,
-                    workspace_id=workspace_id,
-                )
-            else:
-                if image._context_directory is None:
-                    raise InvalidRequestError("Dockerfile image has no build context")
-                upload_key = asyncssh.generate_private_key(
-                    "ssh-ed25519", comment="thunder-image-upload"
-                )
-                upload_public_key = (
-                    upload_key.export_public_key().decode("utf-8").strip()
-                )
-                context = await asyncio.to_thread(
-                    _create_canonical_build_context,
-                    image._context_directory,
-                    self.config.paths.image_build_contexts,
-                )
-                request_body = {
-                    "recipe_hash": context.recipe_hash,
-                    "context_hash": context.context_hash,
-                    "dockerfile_hash": context.dockerfile_hash,
-                    "build_options_hash": context.build_options_hash,
-                    "archive_bytes": context.archive_bytes,
-                    "ssh_public_key": upload_public_key,
-                    **scope,
-                }
-                if image._display_name is not None:
-                    request_body["display_name"] = image._display_name
-                if image._registry_host is not None:
-                    request_body["registry_host"] = image._registry_host
-                    request_body["registry_username"] = image._registry_username
-                    request_body["registry_password"] = image._registry_password
-                request_body.update(mode_fields)
-                if queue:
-                    request_body["queue"] = True
-                if spec is not None:
-                    request_body["spec"] = dict(spec)
-                response = await self._start_image(
-                    "/sandbox-images/from-dockerfile",
-                    request_body,
-                    deadline=deadline,
-                    workspace_id=workspace_id,
-                )
-                upload = response.get("upload")
-                if upload is not None:
-                    if not isinstance(upload, dict):
-                        raise ConnectionError("Thunder returned an invalid image upload")
-                    await self._upload_image_context(
-                        context,
-                        upload,
-                        private_key=upload_key,
-                        deadline=deadline,
-                    )
-                del upload_key
-            resolved = await self._wait_for_image(
-                response, deadline=deadline, workspace_id=workspace_id
-            )
-        finally:
-            if context is not None:
-                await asyncio.to_thread(context.close)
-        # The variant must be the one the sandbox boots. A container image for
-        # a VM sandbox means the API took this SDK for one older than 1.0.0.
-        if timing_sensitive and resolved.vm:
-            raise ConnectionError("Thunder built a VM image for a timing-sensitive sandbox")
-        if not timing_sensitive and not resolved.vm:
-            raise ConnectionError(
-                "Thunder built a container image for a VM sandbox: it took SDK "
-                f"version {__version__!r} for one older than 1.0.0"
-            )
-        return resolved
-
-    async def _start_image(
-        self,
-        path: str,
-        body: dict[str, object],
-        *,
-        deadline: float | None,
-        workspace_id: str,
-    ) -> dict[str, Any]:
-        try:
-            return await self._request(
-                "POST", path, body=body, timeout=self._request_timeout(deadline)
-            )
-        except AuthenticationError as exc:
-            # A role that cannot build is not a bad token, which is what this
-            # error type otherwise suggests. A request with gatedFeatures can
-            # be refused with this code for another reason, so it stays as is.
-            if exc.code != "forbidden" or "gatedFeatures" in body:
-                raise
-            raise AuthenticationError(
-                f"developer access to workspace {workspace_id!r} is required "
-                "to build or import its images",
-                code=exc.code,
-                status=exc.status,
-            ) from exc
-
-    def _request_timeout(self, deadline: float | None) -> float:
-        if deadline is None:
-            return 60
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise SandboxTimeoutError("image preparation timed out")
-        return min(remaining, 60)
-
-    async def _upload_image_context(
-        self,
-        context: "_CanonicalBuildContext",
-        upload: dict[str, Any],
-        *,
-        private_key: asyncssh.SSHKey,
-        deadline: float | None,
+    async def _upload_build_context(
+        self, context: "_CanonicalBuildContext", upload: Mapping[str, object]
     ) -> None:
-        try:
-            host = upload["host"]
-            port = upload["port"]
-            username = upload["username"]
-            path = upload["path"]
-            host_public_key = upload["host_public_key"]
-            expires_at = upload["expires_at"]
-        except (KeyError, TypeError) as error:
-            raise ConnectionError("Thunder returned an incomplete image upload") from error
+        """Send the build context with the presigned request a start returned.
+
+        The request goes straight to object storage, so it carries none of
+        this client's headers or credentials. Transient failures retry until
+        the upload expires; the build, and its sandbox, fail if the archive
+        never arrives.
+        """
+        url, method, headers, expires_at = (
+            upload.get("url"),
+            upload.get("method"),
+            upload.get("headers") or {},
+            upload.get("expires_at"),
+        )
         if (
-            not isinstance(host, str)
-            or not host
-            or host != host.strip()
-            or not isinstance(port, int)
-            or isinstance(port, bool)
-            or not 1 <= port <= 65535
-            or username != "image-upload"
-            or path != "/build-context.tar"
-            or not isinstance(host_public_key, str)
+            not isinstance(url, str)
+            or not url.startswith("https://")
+            or method != "PUT"
+            or not isinstance(headers, Mapping)
             or not isinstance(expires_at, str)
         ):
-            raise ConnectionError("Thunder returned an invalid image upload")
+            raise ConnectionError("Thunder returned an invalid build context upload")
         try:
-            expiry_seconds = parse_time(expires_at).timestamp()
+            deadline = parse_time(expires_at).timestamp()
         except ValueError as error:
-            raise ConnectionError("Thunder returned an invalid image upload expiry") from error
-        try:
-            host_key = asyncssh.import_public_key(host_public_key)
-            canonical_host_key = host_key.export_public_key().decode("utf-8").strip()
-        except (asyncssh.Error, UnicodeError, ValueError) as error:
-            raise ConnectionError("Thunder returned an invalid image upload host key") from error
-        if canonical_host_key != host_public_key.strip():
-            raise ConnectionError("Thunder returned an invalid image upload host key")
+            raise ConnectionError("Thunder returned an invalid build context upload") from error
+        request_headers = {str(key): str(value) for key, value in headers.items()}
+        request_headers["Content-Length"] = str(context.archive_bytes)
 
-        while True:
-            remaining = expiry_seconds - datetime.now(timezone.utc).timestamp()
-            if deadline is not None:
-                remaining = min(remaining, deadline - time.monotonic())
-            if remaining <= 0:
-                raise SandboxTimeoutError("image upload expired before it completed")
-            try:
-                await asyncio.wait_for(
-                    self._sftp_image_context(
-                        context,
-                        host=host,
-                        port=port,
-                        username=username,
-                        path=path,
-                        private_key=private_key,
-                        host_key=host_key,
-                    ),
-                    timeout=remaining,
-                )
-                return
-            except (
-                asyncssh.PermissionDenied,
-                asyncssh.HostKeyNotVerifiable,
-                asyncssh.SFTPError,
-            ) as error:
-                raise ConnectionError(
-                    f"the image builder rejected the SFTP upload: {error}"
-                ) from error
-            # A timeout is the upload's window running out, or the connection's
-            # own (connect_timeout), which is retried like any other failure.
-            except (OSError, asyncssh.Error, asyncio.TimeoutError) as error:
-                remaining = expiry_seconds - datetime.now(timezone.utc).timestamp()
-                if deadline is not None:
-                    remaining = min(remaining, deadline - time.monotonic())
-                if remaining <= 1:
-                    if isinstance(error, asyncio.TimeoutError):
-                        raise SandboxTimeoutError(
-                            "image upload expired before it completed"
-                        ) from error
-                    raise ConnectionError(
-                        f"could not upload the image build context over SFTP: {error}"
-                    ) from error
-                await asyncio.sleep(min(1.0, remaining))
+        async def archive_chunks() -> AsyncGenerator[bytes, None]:
+            # A plain byte stream: a file object would make aiohttp add a
+            # Content-Disposition (and Content-Type) the URL was not signed for.
+            with context.archive_path.open("rb") as archive:
+                while chunk := await asyncio.to_thread(archive.read, 1 << 20):
+                    yield chunk
 
-    async def _sftp_image_context(
-        self,
-        context: "_CanonicalBuildContext",
-        *,
-        host: str,
-        port: int,
-        username: str,
-        path: str,
-        private_key: asyncssh.SSHKey,
-        host_key: asyncssh.SSHKey,
-    ) -> None:
-        connection = await asyncssh.connect(
-            host,
-            port,
-            username=username,
-            client_keys=[private_key],
-            known_hosts=([host_key], [], []),
-            agent_path=None,
-            preferred_auth=["publickey"],
-            config=None,
-            connect_timeout=UPLOAD_CONNECT_TIMEOUT_SECONDS,
-            keepalive_interval=UPLOAD_KEEPALIVE_INTERVAL_SECONDS,
-            keepalive_count_max=UPLOAD_KEEPALIVE_COUNT_MAX,
-        )
-        try:
-            async with connection.start_sftp_client() as sftp:
-                async with sftp.open(path, "wb") as remote:
-                    with context.archive_path.open("rb") as archive:
-                        while chunk := archive.read(1024 * 1024):
-                            await remote.write(chunk)
-        finally:
-            connection.close()
-            await connection.wait_closed()
-
-    async def _wait_for_image(
-        self,
-        response: dict[str, Any],
-        *,
-        deadline: float | None,
-        workspace_id: str,
-    ) -> "_ResolvedImage":
-        from .image import _ResolvedImage
-
-        # Without the selector, an image only a private workspace lists is not
-        # found while it builds.
-        scope: dict[str, object] = (
-            {} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id}
-        )
         delay = 1.0
-        retry_after = 0.0
-        failing_since: float | None = None
-        while True:
-            state = response.get("state")
-            image_id = response.get("id")
-            if not isinstance(image_id, str) or not image_id:
-                raise ConnectionError("Thunder returned an invalid sandbox image ID")
-            if state == "READY":
-                reference = response.get("managed_reference")
-                digest = response.get("managed_digest")
-                if (
-                    not isinstance(reference, str)
-                    or not reference
-                    or not isinstance(digest, str)
-                    or not digest
-                ):
-                    raise ConnectionError("Thunder returned an incomplete ready image")
-                return _ResolvedImage(
-                    image_id,
-                    reference,
-                    digest,
-                    str(response.get("workspace_id") or workspace_id),
-                    vm=response.get("mode") == "vm",
-                )
-            if state == "FAILED":
-                code = response.get("failure_code")
-                detail = response.get("failure") or "image preparation failed"
-                prefix = f"[{code}] " if code else ""
-                raise SandboxFailedError(
-                    prefix + str(detail), code=str(code) if code else None
-                )
-            if state != "BUILDING":
-                raise ConnectionError(f"Thunder returned an unknown image state: {state!r}")
-            wait = max(delay, retry_after)
-            if deadline is not None:
-                wait = min(wait, max(0, deadline - time.monotonic()))
-            await asyncio.sleep(wait)
-            delay = min(IMAGE_POLL_MAX_DELAY_SECONDS, delay * 2)
-            try:
-                response = await self._request(
-                    "GET",
-                    f"/sandbox-images/{image_id}",
-                    query=scope,
-                    timeout=self._request_timeout(deadline),
-                )
-            except (ConnectionError, RetryableError) as exc:
-                # Asked again later: the image builds whether or not anyone
-                # asks. Every create waiting on an image polls, against one
-                # organization-wide limit, so a 429 is expected here.
-                now = time.monotonic()
-                failing_since = now if failing_since is None else failing_since
-                if now - failing_since >= IMAGE_POLL_OUTAGE_SECONDS:
-                    raise
-                retry_after = exc.retry_after or 0.0
-                continue
-            failing_since, retry_after = None, 0.0
+        async with aiohttp.ClientSession() as session:
+            while True:
+                try:
+                    async with session.put(
+                        url,
+                        data=archive_chunks(),
+                        headers=request_headers,
+                        skip_auto_headers=["Content-Type"],
+                        timeout=aiohttp.ClientTimeout(total=max(60.0, deadline - time.time())),
+                    ) as response:
+                        if response.status < 300:
+                            return
+                        detail = (await response.text())[:200]
+                        if response.status < 500 and response.status != 429:
+                            raise ConnectionError(
+                                "object storage refused the build context upload "
+                                f"(HTTP {response.status}): {detail}"
+                            )
+                except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
+                    pass
+                if time.time() + delay >= deadline:
+                    raise SandboxTimeoutError(
+                        "the build context upload did not finish before it expired"
+                    )
+                await asyncio.sleep(delay)
+                delay = min(30.0, delay * 2.0)
 
     @on_bridge
     async def close_async(self) -> None:
