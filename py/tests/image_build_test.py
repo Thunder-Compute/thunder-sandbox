@@ -56,6 +56,20 @@ class ImageBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("vm", body)
         self.assertNotIn("timing_sensitive", body)
 
+    async def test_snapshot_reads_its_id_as_an_image(self) -> None:
+        self.answer("vm")
+        resolved = await self.client._resolve_image(thunder.Image.from_snapshot("snap-abc"))
+        self.assertTrue(resolved.vm)
+        self.assertEqual(self.requests, [("GET", "/sandbox-images/snap-abc", None)])
+
+    async def test_snapshot_refuses_timing_sensitive(self) -> None:
+        self.answer("vm")
+        with self.assertRaises(thunder.InvalidRequestError):
+            await self.client._resolve_image(
+                thunder.Image.from_snapshot("snap-abc"), timing_sensitive=True
+            )
+        self.assertEqual(self.requests, [])
+
     async def test_timing_sensitive_build_asks_for_the_container_image(self) -> None:
         self.answer(None)
         resolved = await self.client._resolve_image(

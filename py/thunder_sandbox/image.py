@@ -13,10 +13,13 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from ._common.exceptions import InvalidRequestError
 from ._common.types import MAIN_WORKSPACE_ID
+
+if TYPE_CHECKING:
+    from .snapshot import Snapshot
 
 MAX_BUILD_CONTEXT_BYTES = 5 * 1024 * 1024 * 1024
 # Thunder's builder refuses a context with more entries (files, directories
@@ -34,14 +37,15 @@ _RECIPE_DOMAIN = b"thunder-sandbox-dockerfile-recipe-v1\0"
 
 @dataclass(frozen=True, repr=False)
 class Image:
-    """An image recipe for a sandbox: a registry reference or a directory
-    with a Dockerfile.
+    """An image recipe for a sandbox: a registry reference, a directory
+    with a Dockerfile, or a snapshot of a sandbox (``from_snapshot``).
 
     Nothing is built or pulled when an ``Image`` is made. Thunder resolves the
     recipe on every ``Sandbox.create``, and builds each recipe once per
     organization, so a recipe already built (here or in another workspace)
-    is ready at once. Images are never addressed by ID: a resolved image may
-    be removed once no sandbox uses it, and is resolved again when needed.
+    is ready at once. Images are never addressed by ID, except snapshots: a
+    resolved image may be removed once no sandbox uses it, and is resolved
+    again when needed.
 
     The image's ENTRYPOINT, CMD, WORKDIR and ENV are the sandbox's defaults.
     ``Sandbox.create`` overrides them for that sandbox only; the image itself
@@ -53,15 +57,33 @@ class Image:
     no part in equality, and the repr never shows credentials.
     """
 
-    # Later: from_snapshot.
-
-    _source: Literal["registry", "dockerfile"]
+    _source: Literal["registry", "dockerfile", "snapshot"]
     _registry_url: str | None = None
     _registry_username: str | None = field(default=None, compare=False)
     _registry_password: str | None = field(default=None, compare=False)
     _registry_host: str | None = field(default=None, compare=False)
     _context_directory: Path | None = None
     _display_name: str | None = field(default=None, compare=False)
+    _snapshot_id: str | None = None
+
+    @staticmethod
+    def from_snapshot(snapshot: "str | Snapshot") -> "Image":
+        """A snapshot of a sandbox, by its ID (what
+        ``sandbox.filesystem.snapshot()`` returns) or a ``Snapshot``.
+
+        A sandbox created from it boots the snapshot's image with the
+        snapshot's files restored and runs its image command, unless
+        ``Sandbox.create`` overrides it. ``create`` first waits for the
+        snapshot to be taken, as for an image build, and raises
+        ``SandboxFailedError`` if it failed. The sandbox gets at least the
+        snapshot sandbox's ``storage_gib``, and is a VM sandbox in the
+        snapshot's workspace: not ``timing_sensitive``.
+        """
+        from .snapshot import Snapshot, _check_snapshot_id
+
+        snapshot_id = snapshot.id if isinstance(snapshot, Snapshot) else snapshot
+        _check_snapshot_id(snapshot_id)
+        return Image(_source="snapshot", _snapshot_id=snapshot_id)
 
     @staticmethod
     def from_registry(
@@ -150,6 +172,8 @@ class Image:
         )
 
     def __repr__(self) -> str:
+        if self._source == "snapshot":
+            return f"Image.from_snapshot({self._snapshot_id!r})"
         if self._source == "registry":
             credentials = ", credentials=<redacted>" if self._registry_username else ""
             return f"Image.from_registry({self._registry_url!r}{credentials})"
