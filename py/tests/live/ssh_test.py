@@ -13,11 +13,7 @@ import thunder_sandbox as thunder
 
 
 @pytest.mark.skipif(shutil.which("ssh") is None, reason="needs the ssh client")
-def test_ssh_through_the_tunnel(sandbox: thunder.Sandbox, mode: str) -> None:
-    if mode != "vm":
-        with pytest.raises(thunder.UnsupportedFeatureError):
-            sandbox.network.ssh_credential()
-        return
+def test_ssh_through_the_tunnel(sandbox: thunder.Sandbox) -> None:
     credential = sandbox.network.ssh_credential()
     assert credential.identity_file.is_file() and credential.certificate_file.is_file()
     proxy = shlex.join([sys.executable, "-m", "thunder_sandbox.tunnel", sandbox.id, "22"])
@@ -36,9 +32,7 @@ def test_ssh_through_the_tunnel(sandbox: thunder.Sandbox, mode: str) -> None:
     assert (result.returncode, result.stdout) == (0, "over-ssh\n"), result.stderr
 
 
-def test_the_tunnel_proxy_reports_a_closed_port(sandbox: thunder.Sandbox, mode: str) -> None:
-    if mode != "vm":
-        pytest.skip("runs on VM-root sandboxes only")
+def test_the_tunnel_proxy_reports_a_closed_port(sandbox: thunder.Sandbox) -> None:
     result = subprocess.run(
         [sys.executable, "-m", "thunder_sandbox.tunnel", sandbox.id, "1"],
         input=b"", capture_output=True, timeout=60, check=False,
