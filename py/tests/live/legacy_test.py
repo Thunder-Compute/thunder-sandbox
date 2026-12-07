@@ -101,11 +101,11 @@ def test_transfers(legacy: tuple[str, thunder.Sandbox], tmp_path: Path) -> None:
     tree = tmp_path / "tree"
     (tree / "d").mkdir(parents=True)
     (tree / "d" / "x").write_text("x")
-    sandbox.filesystem.upload(tree, base + "/tree")
-    sandbox.filesystem.download(base + "/tree", tmp_path / "back")
+    sandbox.filesystem.upload(tree, base + "/tree").wait()
+    sandbox.filesystem.download(base + "/tree", tmp_path / "back").wait()
     assert (tmp_path / "back" / "d" / "x").read_text() == "x"
     with pytest.raises(thunder.UnsupportedFeatureError):
-        sandbox.filesystem.upload(tree, base + "/owned", user="nobody")
+        sandbox.filesystem.upload(tree, base + "/owned", user="nobody").wait()
     _, out, _ = sh(sandbox, f"stat -c '%U' {base}/a/f.txt")
     print(f"{shape}: uploads owned by {out.strip()}")
 

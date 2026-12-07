@@ -62,7 +62,7 @@ from .._common.exceptions import (
     UnsupportedFeatureError,
 )
 from .. import _credentials as credentials
-from .._common.types import SandboxInfo, _SSHEndpoint
+from .._common.types import SandboxInfo, TransferPhase, _SSHEndpoint
 from ._jobs import (
     JobSpec,
     JobState,
@@ -584,6 +584,9 @@ class _SSHChannelBase(ExecutionChannel):
             raise SandboxTimeoutError(f"{name} did not finish within {timeout_sec:g} seconds") from exc
 
     async def _upload(self, request: UploadRequest) -> TransferResult:
+        # These channels report only the phase: no byte counts.
+        if request.meter is not None:
+            request.meter.phase(TransferPhase.TRANSFERRING)
         return await self._within(
             self._upload_now(request),
             request.options.timeout_sec,
@@ -675,6 +678,8 @@ class _SSHChannelBase(ExecutionChannel):
             )
 
     async def _download(self, request: DownloadRequest) -> TransferResult:
+        if request.meter is not None:
+            request.meter.phase(TransferPhase.TRANSFERRING)
         return await self._within(
             self._download_now(request),
             request.options.timeout_sec,

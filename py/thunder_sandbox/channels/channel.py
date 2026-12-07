@@ -34,6 +34,7 @@ from typing import Any, ClassVar, Union
 
 from .._common.exceptions import NotFoundError, UnsupportedFeatureError
 from .._common.types import SandboxMetrics
+from ._transfer import check_upload_source, local_download_target
 from .spec import (
     DownloadRequest,
     ExecRequest,
@@ -253,12 +254,27 @@ class ExecutionChannel(abc.ABC):
             return await self._attach_image_command()
         return await self._attach(exec_id)
 
-    async def upload(self, request: UploadRequest) -> TransferResult:
+    def check_upload(self, request: UploadRequest) -> None:
+        """Refuse, before anything moves, an upload this channel can't make:
+        an option it doesn't support, or a source no channel can send."""
         self._check(request, self.upload_support)
+        check_upload_source(request.local_path, contents_only=request.options.contents_only)
+
+    def check_download(self, request: DownloadRequest) -> None:
+        """Refuse, before anything moves, a download this channel can't make:
+        an option it doesn't support, or a local destination it can't land
+        at."""
+        self._check(request, self.download_support)
+        local_download_target(
+            request.source, request.local_path, contents_only=request.options.contents_only
+        )
+
+    async def upload(self, request: UploadRequest) -> TransferResult:
+        self.check_upload(request)
         return await self._upload(request)
 
     async def download(self, request: DownloadRequest) -> TransferResult:
-        self._check(request, self.download_support)
+        self.check_download(request)
         return await self._download(request)
 
     async def metrics(self) -> SandboxMetrics:

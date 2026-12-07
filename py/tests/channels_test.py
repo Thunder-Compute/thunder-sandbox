@@ -174,12 +174,19 @@ class SupportTableTest(unittest.TestCase):
 
 
 class ChannelCheckTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Uploads check their source before anything else: give them one.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.source = Path(directory.name) / "x"
+        self.source.mkdir()
+
     async def test_defaults_pass_on_a_restrictive_channel(self) -> None:
         channel = FakeChannel()
         handle = await channel.exec(ExecRequest(EXEC_ID, ("true",)))
         self.assertEqual(handle.exec_id, EXEC_ID)
         self.assertEqual(len(channel.started), 1)
-        await channel.upload(UploadRequest(Path("x"), "/tmp/x"))
+        await channel.upload(UploadRequest(self.source, "/tmp/x"))
 
     async def test_attach_routes_the_image_command(self) -> None:
         # A channel that doesn't serve the image's command reports it absent.
@@ -221,14 +228,14 @@ class ChannelCheckTest(unittest.IsolatedAsyncioTestCase):
     async def test_nested_transfer_fields(self) -> None:
         channel = FakeChannel()
         await channel.upload(
-            UploadRequest(Path("x"), "/tmp/x", options=TransferOptions(contents_only=True))
+            UploadRequest(self.source, "/tmp/x", options=TransferOptions(contents_only=True))
         )
         with self.assertRaisesRegex(UnsupportedFeatureError, "options.timeout_sec"):
             await channel.upload(
-                UploadRequest(Path("x"), "/tmp/x", options=TransferOptions(timeout_sec=5))
+                UploadRequest(self.source, "/tmp/x", options=TransferOptions(timeout_sec=5))
             )
         with self.assertRaisesRegex(UnsupportedFeatureError, "does not support user"):
-            await channel.upload(UploadRequest(Path("x"), "/tmp/x", user=1000))
+            await channel.upload(UploadRequest(self.source, "/tmp/x", user=1000))
 
 
 class SpecValidationTest(unittest.TestCase):

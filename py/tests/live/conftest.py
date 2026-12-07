@@ -192,14 +192,14 @@ def write_text(sandbox: thunder.Sandbox, path: str, text: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(tmp) / "file"
         local.write_text(text)
-        sandbox.filesystem.upload(local, path)
+        sandbox.filesystem.upload(local, path).wait()
 
 
 def read_text(sandbox: thunder.Sandbox, path: str) -> str:
     """Read ``path`` through a download."""
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(tmp) / "file"
-        sandbox.filesystem.download(path, local)
+        sandbox.filesystem.download(path, local).wait()
         return local.read_text()
 
 

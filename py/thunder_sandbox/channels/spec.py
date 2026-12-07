@@ -16,6 +16,7 @@ Durations are seconds, as floats, and their names end in ``_sec``.
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 import math
 import re
@@ -25,6 +26,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .._common.exceptions import InvalidRequestError
+from .._common.types import TransferPhase, TransferProgress
 
 # A field every channel must accept, which its support table therefore leaves
 # out: the identity of the request and the operation itself.
@@ -367,6 +369,38 @@ class TransferOptions:
         check_seconds(self.timeout_sec, "timeout_sec")
 
 
+class TransferMeter:
+    """Where a channel reports a transfer's progress, on the bridge's loop.
+
+    ``progress`` is a frozen snapshot, replaced whole on every change, so any
+    thread can read it without a lock. A channel that doesn't count bytes
+    reports only the phase. """
+
+    def __init__(self) -> None:
+        self.progress = TransferProgress(TransferPhase.PREPARING)
+
+    def phase(self, phase: TransferPhase) -> None:
+        self.progress = dataclasses.replace(self.progress, phase=phase)
+
+    def transferring(self, total: int | None = None) -> None:
+        """Bytes start moving; ``total`` if known."""
+        current = self.progress
+        self.progress = TransferProgress(
+            TransferPhase.TRANSFERRING,
+            current.bytes_done or 0,
+            total if total is not None else current.bytes_total,
+        )
+
+    def total(self, total: int) -> None:
+        if self.progress.bytes_total != total:
+            self.progress = dataclasses.replace(self.progress, bytes_total=total)
+
+    def moved(self, done: int) -> None:
+        """``done`` bytes have moved in all; never counted backwards."""
+        if done > (self.progress.bytes_done or 0):
+            self.progress = dataclasses.replace(self.progress, bytes_done=done)
+
+
 @dataclass(frozen=True)
 class UploadRequest:
     """Copies ``local_path`` into the sandbox at ``destination``, an absolute
@@ -378,6 +412,9 @@ class UploadRequest:
     options: TransferOptions = field(default_factory=TransferOptions)
     user: int | str | None = None
     group: int | str | None = None
+    # Where the channel reports progress; every channel takes it, and those
+    # that don't count bytes report only the phase.
+    meter: TransferMeter | None = field(default=None, compare=False, metadata=CORE)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "local_path", Path(self.local_path))
@@ -394,6 +431,7 @@ class DownloadRequest:
     source: str = field(metadata=CORE)
     local_path: Path = field(metadata=CORE)
     options: TransferOptions = field(default_factory=TransferOptions)
+    meter: TransferMeter | None = field(default=None, compare=False, metadata=CORE)
 
     def __post_init__(self) -> None:
         _check_absolute(self.source, "download source")

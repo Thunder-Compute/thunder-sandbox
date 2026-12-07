@@ -124,7 +124,7 @@ class NetworkPolicy:
 MAIN_WORKSPACE_ID = "main"
 
 
-def workspace_scope(workspace_id: str) -> dict[str, str]:
+def workspace_scope(workspace_id: str) -> dict[str, object]:
     """The query or body fields that select a workspace: none for main."""
     return {} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id}
 
@@ -216,6 +216,44 @@ class SandboxInfo:
     _desired_network_policy_generation: int | None = field(
         default=None, repr=False, compare=False
     )
+
+
+# ============================================================ transfers
+
+
+class TransferPhase(str, Enum):
+    """Where an upload or download is."""
+
+    #: Packing what is copied, or waiting for the sandbox to start sending it.
+    PREPARING = "preparing"
+    #: Bytes are moving.
+    TRANSFERRING = "transferring"
+    #: Everything has arrived; it is being unpacked and put in place.
+    FINISHING = "finishing"
+    #: In place.
+    DONE = "done"
+    #: It failed, and nothing was put in place; ``Transfer.wait`` raises why.
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class TransferProgress:
+    """How far an upload or download has got, from ``Transfer.progress``.
+
+    The byte counts are of the transfer as sent, which packs what is copied
+    with a little overhead, so they come out somewhat above the files' own
+    sizes. Both are None on sandboxes created before SDK 1.0, which report
+    only the phase.
+    """
+
+    phase: TransferPhase
+    #: Bytes sent (upload) or received (download) so far. It never goes
+    #: backwards: after a connection is lost and the transfer resumes, it
+    #: holds until the transfer passes where it had got to.
+    bytes_done: int | None = None
+    #: The transfer's total; None until known. An upload knows it once
+    #: packed; a download learns it partway through.
+    bytes_total: int | None = None
 
 
 # ============================================================ metrics

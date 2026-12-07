@@ -38,7 +38,7 @@ def blocking(client: thunder.Client) -> None:
         command.stdin  # type: ignore[attr-defined]
     assert_type(process.state, thunder.ExecState)
     assert_type(client.list_workspaces(), list[Workspace])
-    sandbox.filesystem.upload("x", "/x", contents_only=True, timeout_sec=5.0)
+    sandbox.filesystem.upload("x", "/x", contents_only=True, timeout_sec=5.0).wait()
     sandbox.network.update_policy(block_network=True)
     credential = sandbox.network.ssh_credential()
     assert_type(credential, thunder.SSHCredential)
@@ -78,7 +78,10 @@ async def awaitable(client: thunder.Client) -> None:
         assert_type(line, bytes)
     async for found in thunder.Sandbox.list_async():
         assert_type(found, thunder.Sandbox)
-    await sandbox.filesystem.download_async("/x", "x")
+    transfer = await sandbox.filesystem.download_async("/x", "x")
+    assert_type(transfer, thunder.Transfer)
+    assert_type(transfer.progress, thunder.TransferProgress)
+    assert_type(await transfer.wait_async(), str)
     assert_type(await sandbox.network.ssh_credential_async(), thunder.SSHCredential)
     async with client:
         pass

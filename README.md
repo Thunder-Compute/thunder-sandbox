@@ -200,10 +200,32 @@ does: a path that is an existing directory receives the source inside it, and
 missing parent directories are created.
 
 ```python
-sandbox.filesystem.upload("./data", "/data")
-sandbox.filesystem.upload("./src/.", "/app")             # the contents only
-sandbox.filesystem.download("/app/results", "./results")
+sandbox.filesystem.upload("./data", "/data").wait()
+sandbox.filesystem.upload("./src/.", "/app").wait()      # the contents only
+sandbox.filesystem.download("/app/results", "./results").wait()
 ```
+
+`upload` and `download` return a `Transfer` as soon as the copy has started:
+`wait()` (or `await wait_async()`) waits for it to finish and returns where it
+was put, raising if it failed. A bad argument raises from `upload` or
+`download` itself. Meanwhile `progress` says how far it has got, without
+asking the sandbox:
+
+```python
+transfer = sandbox.filesystem.upload("./dataset", "/data")
+while transfer.progress.phase not in (thunder.TransferPhase.DONE, thunder.TransferPhase.FAILED):
+    p = transfer.progress                # phase, bytes_done, bytes_total
+    print(p.phase.value, p.bytes_done, p.bytes_total)
+    time.sleep(1)
+transfer.wait()
+```
+
+`bytes_total` is None until it is known: an upload knows it once the source is
+packed, and a download learns it partway through. The counts include a little
+packing overhead, and never go backwards. Sandboxes created before SDK 1.0
+report only the phase. A transfer runs to the end whether or not anyone waits
+for it; `wait(timeout_sec=...)` limits only the wait, while `upload`'s and
+`download`'s own `timeout_sec` bounds the transfer.
 
 Relative sandbox paths, here and in `exec`'s `workdir`, start from `/` (on a
 sandbox created without an image before SDK 1.0, from the default user's home),

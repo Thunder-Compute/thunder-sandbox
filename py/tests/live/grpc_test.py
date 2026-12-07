@@ -89,17 +89,43 @@ def test_a_token_is_renewed_before_it_expires(vm, monkeypatch) -> None:  # type:
     assert fetches == 1
 
 
+def _progress_until_done(transfer: thunder.Transfer) -> list[thunder.TransferProgress]:
+    """Every distinct progress seen while ``transfer`` runs, polling it."""
+    seen = [transfer.progress]
+    while seen[-1].phase not in (thunder.TransferPhase.DONE, thunder.TransferPhase.FAILED):
+        time.sleep(0.05)
+        if transfer.progress != seen[-1]:
+            seen.append(transfer.progress)
+    transfer.wait()
+    return seen
+
+
+def _check_progress(seen: list[thunder.TransferProgress], *, at_least: int) -> None:
+    last = seen[-1]
+    assert last.phase is thunder.TransferPhase.DONE
+    assert last.bytes_total is not None and last.bytes_total >= at_least
+    assert last.bytes_done == last.bytes_total
+    done = [p.bytes_done or 0 for p in seen]
+    assert done == sorted(done), "bytes_done went backwards"
+    # Counted along the way, not only at the end.
+    assert any(0 < (p.bytes_done or 0) < last.bytes_total for p in seen), seen
+
+
 def test_large_streams(vm: thunder.Sandbox, tmp_path: Path) -> None:
     _grpc(vm)
     # 100 MiB each way through the filesystem.
     data = os.urandom(100 * MIB)
     (tmp_path / "big.bin").write_bytes(data)
     started = time.monotonic()
-    vm.filesystem.upload(tmp_path / "big.bin", "/tmp/big.bin")
+    upload = vm.filesystem.upload(tmp_path / "big.bin", "/tmp/big.bin")
+    seen = _progress_until_done(upload)
     up = time.monotonic() - started
+    _check_progress(seen, at_least=100 * MIB)
     started = time.monotonic()
-    vm.filesystem.download("/tmp/big.bin", tmp_path / "back.bin")
+    download = vm.filesystem.download("/tmp/big.bin", tmp_path / "back.bin")
+    seen = _progress_until_done(download)
     down = time.monotonic() - started
+    _check_progress(seen, at_least=100 * MIB)
     assert hashlib.sha256((tmp_path / "back.bin").read_bytes()).digest() == hashlib.sha256(data).digest()
     process = vm.exec("sha256sum", "/tmp/big.bin")
     assert process.stdout.read().split()[0] == hashlib.sha256(data).hexdigest()

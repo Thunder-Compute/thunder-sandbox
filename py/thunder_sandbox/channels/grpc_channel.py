@@ -91,6 +91,7 @@ from .._common.types import (
     SandboxInfo,
     SandboxMetrics,
     SandboxStatus,
+    TransferPhase,
 )
 from .._sync import AsyncBridge, bridge
 from ._jobs import new_job_id
@@ -113,6 +114,7 @@ from .spec import (
     ExecState,
     ExecStatus,
     ExitReason,
+    TransferMeter,
     TransferResult,
     UploadRequest,
     check_window,
@@ -707,6 +709,9 @@ class GRPCChannel(ExecutionChannel):
             )
             size = spool.tell()
             opening.size = size
+            meter = request.meter
+            if meter is not None:
+                meter.transferring(size)
             # OUT_OF_RANGE: the sandbox has less than it said (it restarted
             # since): ask again where to resume, like after any failure.
             retry = _Retry(self, what, resumable=frozenset({grpc.StatusCode.OUT_OF_RANGE}))
@@ -722,7 +727,7 @@ class GRPCChannel(ExecutionChannel):
                             # After a failure: the request alone reports where to resume.
                             _messages([pb.UploadMessage(request=opening)])
                             if offset is None
-                            else _upload_messages(opening, spool, offset, size)
+                            else _upload_messages(opening, spool, offset, size, meter)
                         )
                         reply = await connection.sandbox.Upload(messages, metadata=metadata)
                 except (grpc.aio.AioRpcError, _GatewayUnavailable) as exc:
@@ -756,7 +761,9 @@ class GRPCChannel(ExecutionChannel):
         extracted.mkdir()
         try:
             with open(transfer_root / "download.tar", "w+b") as spool:
-                await self._receive(request.source, contents_only, spool, what)
+                await self._receive(request.source, contents_only, spool, what, request.meter)
+                if request.meter is not None:
+                    request.meter.phase(TransferPhase.FINISHING)
                 spool.seek(0)
                 root = await asyncio.to_thread(
                     extract_download_archive,
@@ -772,10 +779,19 @@ class GRPCChannel(ExecutionChannel):
             await asyncio.to_thread(shutil.rmtree, transfer_root, True)
         return TransferResult(os.fspath(target))
 
-    async def _receive(self, source: str, contents_only: bool, spool: io.BufferedRandom, what: str) -> None:
+    async def _receive(
+        self,
+        source: str,
+        contents_only: bool,
+        spool: io.BufferedRandom,
+        what: str,
+        meter: TransferMeter | None = None,
+    ) -> None:
         """The download's tar stream into ``spool``, resumed at its offset after
         a failure, and started again under a new transfer ID if the sandbox
-        lost it (ABORTED)."""
+        lost it (ABORTED). ``meter`` is TRANSFERRING from the first chunk,
+        counts what has arrived, and learns the total once the sandbox
+        reports it."""
         retry = _Retry(self, what, resumable=frozenset({grpc.StatusCode.ABORTED}))
         transfer_id = uuid.uuid4().hex
         # The stream's length, once the sandbox reports it (None until then,
@@ -796,8 +812,12 @@ class GRPCChannel(ExecutionChannel):
                     )
                     try:
                         async for chunk in call:
+                            if meter is not None and meter.progress.phase is TransferPhase.PREPARING:
+                                meter.transferring()
                             if chunk.HasField("size"):
                                 size = _download_size(size, chunk.size, what)
+                                if meter is not None:
+                                    meter.total(size)
                             data = _from_offset(chunk.offset, chunk.data, spool.tell(), what)
                             if size is not None and spool.tell() + len(data) > size:
                                 raise SandboxFailedError(
@@ -806,6 +826,8 @@ class GRPCChannel(ExecutionChannel):
                             if data:
                                 await asyncio.to_thread(spool.write, data)
                                 retry.progressed()
+                                if meter is not None:
+                                    meter.moved(spool.tell())
                             if chunk.eof:
                                 if size is not None and spool.tell() != size:
                                     raise SandboxFailedError(
@@ -913,13 +935,14 @@ class _Retry:
         if isinstance(exc, grpc.aio.AioRpcError):
             code = exc.code()
             if code is grpc.StatusCode.UNAUTHENTICATED and not self._renewed:
-                self._renewed = True
                 try:
                     await self._channel._tokens.get(renew=True)
                 except _GatewayUnavailable as unavailable:
-                    # No new token yet: retried as the outage it is.
+                    # No new token yet: retried as the outage it is, and the
+                    # next refusal tries to renew again.
                     exc = unavailable
                 else:
+                    self._renewed = True
                     return
             elif code not in _RETRYABLE and code not in self._resumable:
                 raise _error(exc, self._what) from exc
@@ -1759,10 +1782,12 @@ async def _messages(items: list[T]) -> AsyncIterator[T]:
 
 
 async def _upload_messages(
-    opening: pb.UploadRequest, spool: Any, offset: int, size: int
+    opening: pb.UploadRequest, spool: Any, offset: int, size: int, meter: TransferMeter | None = None
 ) -> AsyncIterator[pb.UploadMessage]:
     """The Upload call's messages: the request, then the spool from ``offset``,
-    the last chunk carrying eof (alone, for an empty remainder)."""
+    the last chunk carrying eof (alone, for an empty remainder). ``meter``
+    counts each chunk once the call has taken it, and is FINISHING once the
+    last is sent: the sandbox then unpacks it."""
     yield pb.UploadMessage(request=opening)
     position = offset
     while True:
@@ -1780,7 +1805,11 @@ async def _upload_messages(
             eof=last,
         ))
         position += len(data)
+        if meter is not None:
+            meter.moved(position)
         if last:
+            if meter is not None:
+                meter.phase(TransferPhase.FINISHING)
             return
 
 

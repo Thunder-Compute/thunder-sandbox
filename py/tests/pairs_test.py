@@ -138,6 +138,9 @@ class WiringTest(unittest.TestCase):
                 name: mock.AsyncMock(side_effect=Reached)
                 for name in ("exec", "attach", "upload", "download")
             },
+            # A transfer is checked before it starts, which reaches the channel.
+            check_upload=mock.Mock(side_effect=Reached),
+            check_download=mock.Mock(side_effect=Reached),
             absolute=mock.AsyncMock(side_effect=lambda path: path),
         )
         sandbox._get_channel = mock.AsyncMock(return_value=channel)  # type: ignore[method-assign]

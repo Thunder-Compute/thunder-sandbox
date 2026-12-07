@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -21,7 +22,8 @@ from thunder_sandbox._common.exceptions import (
     SandboxFailedError,
     ServiceUnavailableError,
 )
-from thunder_sandbox.channels.spec import ExecState, ExecStatus, ExitReason, UploadRequest
+from thunder_sandbox._common.types import TransferPhase, TransferProgress
+from thunder_sandbox.channels.spec import ExecState, ExecStatus, ExitReason, TransferMeter, UploadRequest
 
 try:
     import grpc
@@ -298,6 +300,25 @@ class RetryTest(unittest.IsolatedAsyncioTestCase):
             await retry.failed(rpc_error(grpc.StatusCode.UNAUTHENTICATED))
         channel._recover.assert_awaited_once()
 
+    async def test_a_refusal_after_a_failed_renewal_renews_again(self) -> None:
+        # The renewal that failed doesn't count: the next refusal renews,
+        # and the call carries on once a token is had.
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        channel._tokens.get = mock.AsyncMock(  # type: ignore[method-assign]
+            side_effect=[direct._GatewayUnavailable("down"), "t2"]
+        )
+        channel._recover = mock.AsyncMock()  # type: ignore[method-assign]
+        retry = direct._Retry(channel, "a call")
+        refused = rpc_error(grpc.StatusCode.UNAUTHENTICATED)
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+            await retry.failed(refused)  # renewal fails: retried as an outage
+            await retry.failed(refused)  # renews again, and succeeds
+        self.assertEqual(channel._tokens.get.await_count, 2)
+        # Renewed once since the last progress: a refusal of the new token is raised.
+        with self.assertRaises(AuthenticationError):
+            await retry.failed(refused)
+
 
 def rpc_error(code: Any) -> Any:
     assert direct is not None
@@ -515,6 +536,67 @@ class TransferSizeTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(SandboxFailedError, "as 5, then 6"):
             await self.receive((0, b"abc", False, 5), (3, b"de", True, 6))
 
+
+
+@needs_grpc
+class TransferProgressTest(unittest.IsolatedAsyncioTestCase):
+    """What the gRPC channel reports to a transfer's meter."""
+
+    async def test_an_upload_counts_what_it_sends_against_its_total(self) -> None:
+        assert direct is not None
+        seen: list[Any] = []
+        meter = TransferMeter()
+
+        async def upload(messages: Any, *, metadata: Any) -> Any:
+            async for _ in messages:
+                seen.append(meter.progress)
+            seen.append(meter.progress)
+            return pb.UploadResponse(done=True, path=b"/dst/src")
+
+        connection = mock.Mock()
+        connection.sandbox.Upload = upload
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root, "src")
+            source.mkdir()
+            (source / "file").write_bytes(os.urandom(3 * 1024 * 1024))
+            await transfer_channel(connection).upload(UploadRequest(source, "/dst", meter=meter))
+        total = seen[0].bytes_total
+        self.assertIsNotNone(total)
+        self.assertEqual(seen[0], TransferProgress(TransferPhase.TRANSFERRING, 0, total))
+        done = [progress.bytes_done for progress in seen]
+        self.assertEqual(done, sorted(done))
+        self.assertGreater(len(set(done)), 2)  # counted chunk by chunk
+        self.assertEqual(seen[-1], TransferProgress(TransferPhase.FINISHING, total, total))
+
+    async def test_a_download_learns_its_total_partway(self) -> None:
+        def chunk(offset: int, data: bytes, eof: bool, size: int | None) -> Any:
+            message = pb.TransferChunk(offset=offset, data=data, eof=eof)
+            if size is not None:
+                message.size = size
+            return message
+
+        meter = TransferMeter()
+        seen: list[Any] = []
+
+        class Recording(FakeDownload):
+            async def _iterate(self) -> Any:
+                for item in self._chunks:
+                    seen.append(meter.progress)
+                    yield item
+                seen.append(meter.progress)
+
+        connection = mock.Mock()
+        connection.sandbox.Download = mock.Mock(return_value=Recording([
+            chunk(0, b"abc", False, None), chunk(3, b"de", False, 5), chunk(5, b"", True, 5),
+        ]))
+        await transfer_channel(connection)._receive("/src", False, io.BytesIO(), "download", meter)
+        # Before each chunk is handled: no total until the sandbox sends one.
+        self.assertEqual(seen, [
+            TransferProgress(TransferPhase.PREPARING),
+            TransferProgress(TransferPhase.TRANSFERRING, 3, None),
+            TransferProgress(TransferPhase.TRANSFERRING, 5, 5),
+        ])
+        self.assertEqual(meter.progress, TransferProgress(TransferPhase.TRANSFERRING, 5, 5))
 
 
 if __name__ == "__main__":

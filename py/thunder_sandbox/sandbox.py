@@ -425,15 +425,11 @@ class Sandbox:
     async def wait_until_ready_async(self, *, timeout_sec: float | None = 300) -> Sandbox:
         """Awaitable form of ``wait_until_ready``."""
         check_seconds(timeout_sec, "timeout_sec")
-        deadline = (
-            None
-            if timeout_sec is None
-            else time.monotonic() + timeout_sec + self._restore_budget_sec
-        )
+        limit = None if timeout_sec is None else timeout_sec + self._restore_budget_sec
+        deadline = None if limit is None else time.monotonic() + limit
         if not await self._wait_for_startup(deadline):
             raise SandboxTimeoutError(
-                f"sandbox {self.id} did not become ready within "
-                f"{timeout_sec + self._restore_budget_sec:g} seconds"
+                f"sandbox {self.id} did not become ready within {limit:g} seconds"
             )
         self._raise_unless_ready()
         return self

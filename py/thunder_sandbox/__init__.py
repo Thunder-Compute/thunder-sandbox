@@ -33,10 +33,12 @@ from ._common.types import (
     SandboxInfo,
     SandboxStatus,
     SSHCredential,
+    TransferPhase,
+    TransferProgress,
     Workspace,
 )
 from .client import Client
-from .filesystem import Filesystem
+from .filesystem import Filesystem, Transfer
 from .channels.spec import ExecState, ExitReason
 from .image import Image
 from .network import Network, Tunnel
@@ -53,6 +55,7 @@ __all__ = [
     "RetryableError", "Sandbox", "SandboxError", "SandboxFailedError", "SandboxInfo",
     "SandboxStatus", "SandboxTimeoutError", "ServiceUnavailableError", "Snapshot",
     "SnapshotFailedError", "SnapshotStatus", "SSHCredential",
-    "StreamReader", "StreamWriter", "ThunderError", "ThunderPaths", "Tunnel",
+    "StreamReader", "StreamWriter", "ThunderError", "ThunderPaths", "Transfer",
+    "TransferPhase", "TransferProgress", "Tunnel",
     "UnsupportedFeatureError", "Workspace", "__version__",
 ]

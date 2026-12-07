@@ -5,17 +5,25 @@ Transfers follow ``docker cp``; see ``Filesystem`` for how paths resolve.
 
 from __future__ import annotations
 
+import asyncio
 import os
+from collections.abc import Awaitable
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
-from ._common.exceptions import ConnectionError, InvalidRequestError
-from ._common.types import workspace_scope
+from ._common.exceptions import ConnectionError, InvalidRequestError, SandboxTimeoutError
+from ._common.types import TransferPhase, TransferProgress, workspace_scope
 from ._sync import bridge, on_bridge
 from .channels import ExecutionChannel
 from .channels._transfer import parse_transfer_path
-from .channels.spec import DownloadRequest, TransferOptions, UploadRequest
+from .channels.spec import (
+    DownloadRequest,
+    TransferMeter,
+    TransferOptions,
+    TransferResult,
+    UploadRequest,
+)
 
 if TYPE_CHECKING:
     from .sandbox import Sandbox
@@ -40,6 +48,77 @@ async def _absolute(channel: ExecutionChannel, path: str, what: str) -> str:
     return await channel.absolute(path)
 
 
+# Transfers running in the background. The event loop keeps only weak
+# references to tasks, so a transfer whose handle is dropped is held here
+# until it ends.
+_RUNNING: set[asyncio.Task[str]] = set()
+
+
+def _settled(task: asyncio.Task[str]) -> None:
+    _RUNNING.discard(task)
+    # A failure is kept for wait() to raise, and retrieved here so asyncio
+    # doesn't log it when nobody waits, as a Process's exit isn't either.
+    if not task.cancelled():
+        task.exception()
+
+
+class Transfer:
+    """An upload or download started by ``sandbox.filesystem.upload`` or
+    ``download``. It runs in the background whether or not anyone waits for
+    it, as long as its client is open.
+
+    ``progress`` says how far it has got; ``wait`` waits for it to finish
+    and returns where it was put, or raises why it failed.
+    """
+
+    def __init__(self, meter: TransferMeter, operation: Awaitable[TransferResult], what: str) -> None:
+        self._meter = meter
+        self._what = what
+        self._task: asyncio.Task[str] = asyncio.get_running_loop().create_task(self._run(operation))
+        _RUNNING.add(self._task)
+        self._task.add_done_callback(_settled)
+
+    async def _run(self, operation: Awaitable[TransferResult]) -> str:
+        try:
+            result = await operation
+        except BaseException:
+            self._meter.phase(TransferPhase.FAILED)
+            raise
+        self._meter.phase(TransferPhase.DONE)
+        return result.path
+
+    @property
+    def progress(self) -> TransferProgress:
+        """How far it has got, as last reported: immediate, without asking
+        the sandbox, and safe to read from any thread. See
+        ``TransferProgress``."""
+        return self._meter.progress
+
+    @on_bridge
+    async def wait_async(self, *, timeout_sec: float | None = None) -> str:
+        """Awaitable form of ``wait``."""
+        try:
+            # Shielded: giving up on this wait leaves the transfer running.
+            return await asyncio.wait_for(asyncio.shield(self._task), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            if self._task.done():
+                raise  # the transfer's own timeout_sec
+            raise SandboxTimeoutError(
+                f"{self._what} did not finish within {timeout_sec} seconds"
+            ) from None
+
+    def wait(self, *, timeout_sec: float | None = None) -> str:
+        """Wait until ``DONE`` and return the path it was put at, as
+        ``docker cp`` names it: the destination, or the source's name inside
+        it when the destination is an existing directory.
+
+        Raises the transfer's error if it ``FAILED``. ``timeout_sec`` limits
+        only this wait: on expiry it raises ``SandboxTimeoutError`` and the
+        transfer carries on (the ``timeout_sec`` given to ``upload`` or
+        ``download`` bounds the transfer itself)."""
+        return bridge().run(self.wait_async(timeout_sec=timeout_sec))
+
+
 class Filesystem:
     """A sandbox's files, as ``sandbox.filesystem``: copies in and out,
     following ``docker cp``.
@@ -49,6 +128,9 @@ class Filesystem:
     default). On a sandbox created without an image before SDK 1.0, it starts
     from the default user's home instead. Nothing is expanded: ``~/x`` means
     ``/~/x``. Local paths are relative to this process's working directory.
+
+    ``upload`` and ``download`` return a ``Transfer`` once the copy has
+    started; ``wait()`` on it to wait for the copy to finish.
     """
 
     def __init__(self, sandbox: Sandbox) -> None:
@@ -64,13 +146,12 @@ class Filesystem:
         user: int | str | None = None,
         group: int | str | None = None,
         timeout_sec: float | None = None,
-    ) -> None:
+    ) -> Transfer:
         """Awaitable form of ``upload``."""
         source, source_contents_only = _upload_source(local_path)
         channel = await self._sandbox._get_channel()
-        # The channel checks the source (exists, a file or a directory, named)
-        # and its own support for user and group before touching the sandbox.
-        await channel.upload(UploadRequest(
+        meter = TransferMeter()
+        request = UploadRequest(
             local_path=source,
             destination=await _absolute(channel, remote_path, "upload destination"),
             options=TransferOptions(
@@ -78,7 +159,12 @@ class Filesystem:
             ),
             user=user,
             group=group,
-        ))
+            meter=meter,
+        )
+        # Refused here, before it starts: the source (exists, a file or a
+        # directory, named), and the channel's support for user and group.
+        channel.check_upload(request)
+        return Transfer(meter, channel.upload(request), f"upload to sandbox {self._sandbox.id}")
 
     def upload(
         self,
@@ -89,8 +175,14 @@ class Filesystem:
         user: int | str | None = None,
         group: int | str | None = None,
         timeout_sec: float | None = None,
-    ) -> None:
-        """Copy a local file or directory into the sandbox at ``remote_path``.
+    ) -> Transfer:
+        """Start copying a local file or directory into the sandbox at
+        ``remote_path``, and return the ``Transfer``: ``wait()`` on it waits
+        for the copy to finish, and ``progress`` says how far it has got.
+
+        It returns once the copy has started. A bad argument, or an option the
+        sandbox doesn't support, raises here; anything after that is raised
+        by ``Transfer.wait``.
 
         As with ``docker cp``: if ``remote_path`` is an existing directory, the
         source goes inside it under its own name; otherwise it becomes
@@ -105,7 +197,7 @@ class Filesystem:
           root.
         - ``timeout_sec`` bounds the whole transfer. Default: no limit.
         """
-        bridge().run(self.upload_async(
+        return bridge().run(self.upload_async(
             local_path, remote_path, contents_only=contents_only, user=user, group=group,
             timeout_sec=timeout_sec,
         ))
@@ -118,19 +210,27 @@ class Filesystem:
         *,
         contents_only: bool = False,
         timeout_sec: float | None = None,
-    ) -> None:
+    ) -> Transfer:
         """Awaitable form of ``download``."""
         channel = await self._sandbox._get_channel()
         source = parse_transfer_path(
             await _absolute(channel, remote_path, "download source"), separator="/"
         )
-        await channel.download(DownloadRequest(
+        meter = TransferMeter()
+        request = DownloadRequest(
             source=source.path,
             local_path=Path(local_path),
             options=TransferOptions(
                 contents_only=contents_only or source.contents_only, timeout_sec=timeout_sec
             ),
-        ))
+            meter=meter,
+        )
+        # Refused here, before it starts: a local destination it can't land
+        # at, and options the channel doesn't support.
+        channel.check_download(request)
+        return Transfer(
+            meter, channel.download(request), f"download {source.path} from sandbox {self._sandbox.id}"
+        )
 
     def download(
         self,
@@ -139,8 +239,14 @@ class Filesystem:
         *,
         contents_only: bool = False,
         timeout_sec: float | None = None,
-    ) -> None:
-        """Copy a file or directory from the sandbox to ``local_path``.
+    ) -> Transfer:
+        """Start copying a file or directory from the sandbox to
+        ``local_path``, and return the ``Transfer``: ``wait()`` on it waits
+        for the copy to finish, and ``progress`` says how far it has got.
+
+        It returns once the copy has started. A bad argument raises here;
+        anything after that, such as a source that doesn't exist, is raised
+        by ``Transfer.wait``.
 
         As with ``docker cp``: if ``local_path`` is an existing directory, the
         source goes inside it under its own name; otherwise it becomes
@@ -152,7 +258,7 @@ class Filesystem:
           directory itself; a ``remote_path`` ending in ``/.`` means the same.
         - ``timeout_sec`` bounds the whole transfer. Default: no limit.
         """
-        bridge().run(self.download_async(
+        return bridge().run(self.download_async(
             remote_path, local_path, contents_only=contents_only, timeout_sec=timeout_sec,
         ))
 
