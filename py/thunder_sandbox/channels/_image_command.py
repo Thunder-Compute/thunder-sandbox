@@ -1,8 +1,8 @@
 """The image's command on the SSH channel, read from the files the sandbox
 keeps for it.
 
-A VM or timing-sensitive sandbox runs its image's command (after create's
-overrides) and keeps, in one directory:
+A timing-sensitive sandbox from before SDK 1.0 runs its image's command (after
+create's overrides) and keeps, in ``COMMAND_STATE``:
 
 - ``status.json``: its state, replaced atomically on every change;
 - ``stdout`` and ``stderr``: its output, appended across runs and never
@@ -35,13 +35,9 @@ from .spec import IMAGE_COMMAND_ID, ExecState, ExecStatus, ExitReason
 if TYPE_CHECKING:
     from ._ssh_base import _SSHChannelBase
 
-# Where the sandbox keeps the command's state: on a VM sandbox's disk, and in
-# a timing-sensitive sandbox's container, where SSH sessions land.
-VM_ROOT_COMMAND_STATE = "/var/lib/thunder-sandbox/command"
-GVISOR_COMMAND_STATE = "/run/thunder-image-command"
-# A VM sandbox holds the command here whenever it has one, from boot: the
-# command may start well after SSH does, and its state appears only then.
-VM_ROOT_COMMAND_SPEC = "/run/thunder_seed/vmroot/command.json"
+# Where the sandbox keeps the command's state. It exists from the start when
+# the image has a command, and never when it has none.
+COMMAND_STATE = "/run/thunder-image-command"
 
 # Exit code of the status read when the state directory doesn't exist.
 _NO_STATE_DIRECTORY = 3
@@ -121,20 +117,16 @@ def _decode_status(text: str, boot_id: str = "") -> tuple[ExecStatus, frozenset[
 
 
 async def read_command_status(
-    channel: _SSHChannelBase, directory: str, spec: str | None = None
+    channel: _SSHChannelBase, directory: str = COMMAND_STATE
 ) -> tuple[ExecStatus, frozenset[str]]:
     """The command's status now, with the streams still open.
-
-    Before the sandbox has created ``directory``, the command is
-    ``STARTING`` if ``spec`` (where the sandbox holds a command it has) exists.
-    ``NotFoundError`` when there is neither: the sandbox has no command."""
+    ``NotFoundError`` if there is no ``directory``: the sandbox has no
+    command."""
     quoted = shlex.quote(directory)
-    # Exits 0 with no output, read as STARTING, while only the spec exists.
-    has_spec = f"[ -f {shlex.quote(spec)} ] && exit 0; " if spec else ""
     # The first line is this boot's ID (empty if unreadable), the rest the
     # status file.
     result = await channel._run(
-        f"[ -d {quoted} ] || {{ {has_spec}exit {_NO_STATE_DIRECTORY}; }}; "
+        f"[ -d {quoted} ] || exit {_NO_STATE_DIRECTORY}; "
         "cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo; "
         f"[ -f {quoted}/status.json ] || exit 0; cat {quoted}/status.json",
         name=f"sandbox {channel._sandbox_id} image command status",
@@ -164,11 +156,9 @@ class ImageCommandHandle(ExecHandle):
         directory: str,
         status: ExecStatus,
         open_streams: frozenset[str],
-        spec: str | None = None,
     ) -> None:
         self._channel = channel
         self._directory = directory
-        self._spec = spec
         self._status = status
         self._open = open_streams
         self._streamed: set[str] = set()
@@ -181,7 +171,7 @@ class ImageCommandHandle(ExecHandle):
         return self._status
 
     async def poll(self) -> ExecStatus:
-        self._status, self._open = await read_command_status(self._channel, self._directory, self._spec)
+        self._status, self._open = await read_command_status(self._channel, self._directory)
         return self._status
 
     def _complete(self, name: str) -> bool:

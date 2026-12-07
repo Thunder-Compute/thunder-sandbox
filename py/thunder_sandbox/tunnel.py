@@ -4,8 +4,8 @@ and stdout as a TCP connection to ``PORT`` in the sandbox.
 Made to be a ``ProxyCommand`` for the system's ``ssh`` (see
 ``sandbox.network.ssh_credential``), and works for anything else that speaks
 through a command's stdin and stdout. The connection is a ``Tunnel``
-(``sandbox.network.connect``), so only sandboxes that boot their image as the
-whole VM can be reached.
+(``sandbox.network.connect``), so only sandboxes created with SDK 1.0 or
+later can be reached.
 
 It authenticates as the Thunder CLI does: with ``TNR_API_TOKEN`` if set, else
 the credentials ``tnr login`` saved (under ``TNR_HOME``, if set). It exits 0

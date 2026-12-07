@@ -30,6 +30,10 @@ from thunder_sandbox._common.types import (
     _SSHEndpoint,
 )
 from thunder_sandbox._credentials import CredentialStore
+from thunder_sandbox.channels.grpc_channel import GRPCChannel
+from thunder_sandbox.channels.ssh_channel import SSHChannel
+from thunder_sandbox.channels.ssh_docker_channel import SSHDockerChannel
+from thunder_sandbox.channels.ssh_host_channel import SSHHostChannel
 
 from .credentials_test import FakeClient
 
@@ -101,19 +105,18 @@ def info(**fields: Any) -> SandboxInfo:
 
 
 class SSHCredentialTest(unittest.IsolatedAsyncioTestCase):
-    def sandbox(self, channel_name: str, **fields: Any) -> tuple[thunder.Sandbox, Any]:
+    def sandbox(self, channel_type: Any, **fields: Any) -> tuple[thunder.Sandbox, Any]:
         client = mock.Mock()
         store = client._credentials_for.return_value
         store.write_files = mock.AsyncMock(return_value=(Path("/k"), Path("/c"), 1_800_000_000.0))
         sandbox = thunder.Sandbox(client, info(**fields))
-        channel = mock.Mock()
-        channel.name = channel_name
+        channel = channel_type(client, lambda: sandbox.info)
         sandbox._get_channel = mock.AsyncMock(return_value=channel)  # type: ignore[method-assign]
         return sandbox, client
 
     async def test_a_vm_root_sandbox_gets_the_files_and_its_login(self) -> None:
         sandbox, client = self.sandbox(
-            "grpc", vm=True, workspace_id="ws-1", _ssh=_SSHEndpoint("h", 22, "admin")
+            GRPCChannel, workspace_id="ws-1", _ssh=_SSHEndpoint("h", 22, "admin")
         )
         credential = await sandbox.network.ssh_credential_async()
         self.assertEqual(credential, thunder.SSHCredential(
@@ -122,13 +125,13 @@ class SSHCredentialTest(unittest.IsolatedAsyncioTestCase):
         client._credentials_for.assert_called_once_with("ws-1")
 
     async def test_without_an_endpoint_the_login_is_root(self) -> None:
-        sandbox, _ = self.sandbox("grpc", vm=True)
+        sandbox, _ = self.sandbox(GRPCChannel)
         self.assertEqual((await sandbox.network.ssh_credential_async()).user, "root")
 
     async def test_other_sandboxes_cant_be_reached_so(self) -> None:
-        for name in ("ssh", "ssh-docker", "ssh-host"):
-            with self.subTest(channel=name):
-                sandbox, client = self.sandbox(name)
+        for channel_type in (SSHChannel, SSHDockerChannel, SSHHostChannel):
+            with self.subTest(channel=channel_type.name):
+                sandbox, client = self.sandbox(channel_type)
                 with self.assertRaises(thunder.UnsupportedFeatureError):
                     await sandbox.network.ssh_credential_async()
                 client._credentials_for.assert_not_called()

@@ -48,7 +48,8 @@ def _session_failure(error: BaseException) -> bool:
 
 
 class JumpSSHClient(asyncssh.SSHClient):
-    """Close the dedicated jump transport when its guest connection ends."""
+    """Close the dedicated jump connection when the sandbox connection through
+    it ends."""
 
     def __init__(self, jump: asyncssh.SSHClientConnection) -> None:
         self._jump = jump

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from .snapshot import Snapshot
 
 MAX_BUILD_CONTEXT_BYTES = 5 * 1024 * 1024 * 1024
-# Thunder's builder refuses a context with more entries (files, directories
+# Thunder refuses a context with more entries (files, directories
 # and links) than this; counted here so it is refused before the upload.
 MAX_BUILD_CONTEXT_ENTRIES = 100_000
 # The API's limit on a registry reference.
@@ -404,7 +404,7 @@ class _ContextEntry:
 
 
 def _symlink_target(name: str, path: Path) -> str:
-    """Where the link at ``name`` points, if Thunder's builder accepts it:
+    """Where the link at ``name`` points, if Thunder accepts it:
     relative, and inside the context."""
     target = os.readlink(path)
     if not target or any(character in target for character in "\0\\"):

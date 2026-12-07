@@ -23,7 +23,7 @@ from thunder_sandbox._common.exceptions import (
     ServiceUnavailableError,
     ThunderError,
 )
-from thunder_sandbox.client import Client, _api_error
+from thunder_sandbox.client import Client, _api_error, _idempotent
 
 
 def busy(status: int = 503, retry_after: float | None = None) -> ThunderError:
@@ -122,6 +122,12 @@ class WaitForImageTest(ClientTestCase):
         self.client._request = mock.AsyncMock(side_effect=list(answers))  # type: ignore[method-assign]
         return await self.client._wait_for_image(image("BUILDING"), deadline=deadline, workspace_id="main")
 
+    async def test_a_poll_sends_the_sdk_version(self) -> None:
+        # So the image reads READY only once its configuration is recorded.
+        await self.wait(READY)
+        query = self.client._request.await_args.kwargs["query"]  # type: ignore[attr-defined]
+        self.assertEqual(query.get("sdkVersion"), client_module.__version__)
+
     async def test_polls_slow_down_to_five_seconds(self) -> None:
         await self.wait(*[image("BUILDING")] * 5, READY)
         self.assertEqual(self.slept(), [1.0, 2.0, 4.0, 5.0, 5.0, 5.0])
@@ -183,3 +189,11 @@ HOST_KEY = asyncssh.generate_private_key("ssh-ed25519").export_public_key().deco
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdempotentTest(unittest.TestCase):
+    def test_minting_credentials_can_be_sent_again(self) -> None:
+        for path in ("/sandboxes/ssh-certificate", "/sandbox-gateway/token"):
+            with self.subTest(path=path):
+                self.assertTrue(_idempotent("POST", path))
+        self.assertFalse(_idempotent("POST", "/sandboxes"))

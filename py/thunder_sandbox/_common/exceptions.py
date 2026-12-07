@@ -45,9 +45,10 @@ class RetryableError(ThunderError):
 class CapacityError(RetryableError):
     """No capacity is available for the requested resources right now.
 
-    This is an ordinary scheduling outcome rather than a failure: the request
-    was well formed and nothing is broken, there is simply no free GPU of the
-    requested type. Retrying later is the correct response.
+    This is an ordinary outcome rather than a failure: the request was well
+    formed and nothing is broken, the requested resources are simply not
+    free right now. Retrying later, or creating with ``queue=True``, is the
+    correct response.
     """
 
 
@@ -56,7 +57,7 @@ class RateLimitError(RetryableError):
 
 
 class ServiceUnavailableError(RetryableError):
-    """Thunder could not service the request and it was not applied."""
+    """Thunder could not service the request right now."""
 
 
 class InvalidRequestError(ThunderError, ValueError):
@@ -72,7 +73,8 @@ class ConflictError(ThunderError):
 
 
 class UnsupportedFeatureError(ThunderError):
-    """The requested feature is not supported by Thunder sandboxes."""
+    """The requested feature is not supported, by Thunder or by this
+    sandbox (for example, one created before SDK 1.0)."""
 
 
 class SandboxError(ThunderError):

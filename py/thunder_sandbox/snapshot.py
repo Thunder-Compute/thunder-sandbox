@@ -20,13 +20,13 @@ from ._common.exceptions import (
     SandboxTimeoutError,
 )
 from ._common.timestamps import parse_time
-from ._common.types import MAIN_WORKSPACE_ID
+from ._common.types import workspace_scope
 from ._sync import bridge, on_bridge
 from .client import Client
 
 SNAPSHOT_ID_PREFIX = "snap-"
 # A snapshot is polled after 2 seconds, then twice as long each time, up to
-# this: the backup takes minutes, and every poll counts against the
+# this: taking a snapshot takes minutes, and every poll counts against the
 # organization's rate limit.
 SNAPSHOT_POLL_MAX_DELAY_SECONDS = 15.0
 
@@ -51,8 +51,8 @@ class Snapshot:
     returns) or ``list``. ``from_id`` makes no request: the properties are
     None until ``refresh`` or ``wait_until_ready`` reads the snapshot.
 
-    A snapshot holds the sandbox's writable layer (every file it changed over
-    its image), the image itself, and the image command it ran (entrypoint,
+    A snapshot holds every file the sandbox changed over its image, the
+    image itself, and the image command it ran (entrypoint,
     cmd, workdir). Memory and running processes are not kept: a sandbox
     started from it boots afresh and runs that command again.
     """
@@ -94,7 +94,7 @@ class Snapshot:
         resolved_client = client or Client.default()
         workspace_id = await resolved_client._resolve_workspace(workspace)
         response = await resolved_client._request_json(
-            "GET", "/sandbox-snapshots", query=_scope(workspace_id)
+            "GET", "/sandbox-snapshots", query=workspace_scope(workspace_id)
         )
         if not isinstance(response, list):
             raise ConnectionError("Thunder returned an unexpected response")
@@ -114,7 +114,7 @@ class Snapshot:
     async def refresh_async(self) -> Snapshot:
         """Awaitable form of ``refresh``."""
         response = await self._client._request(
-            "GET", _snapshot_path(self._id), query=_scope(await self._resolve_workspace())
+            "GET", _snapshot_path(self._id), query=workspace_scope(await self._resolve_workspace())
         )
         self._update(response)
         return self
@@ -161,7 +161,7 @@ class Snapshot:
         """Awaitable form of ``delete``."""
         # Like a read: a snapshot outside main is found only with its workspace.
         await self._client._request(
-            "DELETE", _snapshot_path(self._id), query=_scope(await self._resolve_workspace())
+            "DELETE", _snapshot_path(self._id), query=workspace_scope(await self._resolve_workspace())
         )
 
     def delete(self) -> None:
@@ -244,6 +244,3 @@ def _snapshot_path(snapshot_id: str) -> str:
     # Encoded whole, so a "?", "#" or "%" in an ID can't change the request.
     return f"/sandbox-snapshots/{quote(snapshot_id, safe='')}"
 
-
-def _scope(workspace_id: str) -> dict[str, object]:
-    return {} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id}

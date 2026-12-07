@@ -34,7 +34,7 @@ from ._common.exceptions import (
     _WaitWindowElapsedError,
 )
 from ._common.timestamps import parse_time
-from ._common.types import MAIN_WORKSPACE_ID, GPUType, Pricing, Workspace
+from ._common.types import MAIN_WORKSPACE_ID, GPUType, Pricing, Workspace, workspace_scope
 from ._version import __version__
 from ._credentials import CredentialStore
 from ._sync import AsyncBridge, bridge, on_bridge
@@ -45,8 +45,8 @@ if TYPE_CHECKING:
 USER_AGENT = f"thunder-python-sdk/{__version__}"
 
 # The framework a client is used through, sent with every sandbox it creates
-# so Thunder can tell which frameworks and SDK versions are in use. Wrappers
-# (Harbor, compute-sdk, ...) pass their own name.
+# so Thunder can tell which frameworks and SDK versions are in use. A
+# wrapper passes its own name.
 DEFAULT_SOURCE = "sdk"
 # The API refuses a longer source.
 MAX_SOURCE_LENGTH = 64
@@ -139,18 +139,27 @@ def _api_error(
     return error_type(message, code=code, status=status, retry_after=retry_after)
 
 
+def _image_read_query(workspace_id: str) -> dict[str, object]:
+    """The query that reads an image: its workspace, without which an image
+    only a private workspace lists is not found while it builds; and the
+    SDK's version, as a build sends it, so the image reads READY only once
+    its configuration (ENTRYPOINT, CMD, WORKDIR) is recorded."""
+    return {**workspace_scope(workspace_id), "sdkVersion": __version__}
+
+
 def _idempotent(method: str, path: str) -> bool:
     """Whether sending this request twice has the same effect as once.
 
-    Besides the idempotent methods: minting an SSH certificate only issues
-    another one, stopping a stopped sandbox does nothing, and a network-policy
-    update replaces the complete policy. Starting a sandbox is not.
+    Besides the idempotent methods: minting an SSH certificate or a gateway
+    token only issues another one, stopping a stopped sandbox does nothing,
+    and a network-policy update replaces the complete policy. Starting a
+    sandbox is not.
     """
     method = method.upper()
     if method in IDEMPOTENT_METHODS:
         return True
     if method == "POST":
-        return path == "/sandboxes/ssh-certificate" or (
+        return path in ("/sandboxes/ssh-certificate", "/sandbox-gateway/token") or (
             path.startswith("/sandboxes/") and path.endswith("/stop")
         )
     if method == "PATCH":
@@ -209,13 +218,13 @@ class Client:
             raise InvalidRequestError(
                 f"source must be a non-empty string of at most {MAX_SOURCE_LENGTH} characters"
             )
-        self.source = source
-        self.config = config or ClientConfig.from_cli()
-        if not self.config.api_token:
+        self._source = source
+        self._config = config or ClientConfig.from_cli()
+        if not self._config.api_token:
             raise AuthenticationError("no authentication token found; run 'tnr login'")
         self._session: aiohttp.ClientSession | None = None
         self._credential_lock = asyncio.Lock()
-        self._credentials = CredentialStore(self.config.paths, lock=self._credential_lock)
+        self._credentials = CredentialStore(self._config.paths, lock=self._credential_lock)
         self._workspace_credentials = {MAIN_WORKSPACE_ID: self._credentials}
         self._workspace_ids: dict[str, str] = {}
         self._workspace_ids_at = 0.0
@@ -245,12 +254,12 @@ class Client:
             current = _shared.current()
             if current is None:
                 return _shared.install(cls(config, source=source))
-            if current.source != source:
+            if current._source != source:
                 raise ConflictError(
-                    f"the shared client already exists with source {current.source!r}, "
+                    f"the shared client already exists with source {current._source!r}, "
                     f"not {source!r}; close it first to replace it"
                 )
-            if (current.config.api_url, current.config.api_token) != (config.api_url, config.api_token):
+            if (current._config.api_url, current._config.api_token) != (config.api_url, config.api_token):
                 raise ConflictError(
                     "the shared client already exists with other credentials or another "
                     "API URL; close it first to replace it"
@@ -272,7 +281,7 @@ class Client:
     def _start_attribution(self) -> dict[str, str]:
         """The fields every sandbox start request carries: this SDK's version
         and the client's ``source``."""
-        return {"sdkVersion": __version__, "source": self.source}
+        return {"sdkVersion": __version__, "source": self._source}
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._closed:
@@ -333,7 +342,7 @@ class Client:
         renewed_token = False
         while True:
             # _send puts this token in the header before it first awaits.
-            sent_with = self.config.api_token
+            sent_with = self._config.api_token
             try:
                 payload = await self._send(method, path, body, query, attempt_timeout)
                 break
@@ -342,7 +351,7 @@ class Client:
                 # it again with the CLI's renewed token is safe for any method.
                 # A concurrent request may already have read the renewed token.
                 if exc.status != 401 or renewed_token or not (
-                    self.config.api_token != sent_with or self.config.reload_cli_token()
+                    self._config.api_token != sent_with or self._config.reload_cli_token()
                 ):
                     raise
                 renewed_token = True
@@ -399,7 +408,7 @@ class Client:
     ) -> bytes:
         """Send one attempt and return the response body, raising API errors."""
         session = self._get_session()
-        url = f"{self.config.api_url}/v1{path}"
+        url = f"{self._config.api_url}/v1{path}"
         params = (
             {key: str(value) for key, value in query.items() if value not in (None, "")}
             if query
@@ -411,7 +420,7 @@ class Client:
         options = (
             {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout is not None else {}
         )
-        headers = {"Authorization": f"Bearer {self.config.api_token}"}
+        headers = {"Authorization": f"Bearer {self._config.api_token}"}
         async with session.request(
             method, url, json=body, params=params, headers=headers, **options
         ) as response:
@@ -486,7 +495,7 @@ class Client:
         store = self._workspace_credentials.get(workspace_id)
         if store is None:
             store = CredentialStore(
-                self.config.paths, workspace_id=workspace_id, lock=self._credential_lock
+                self._config.paths, workspace_id=workspace_id, lock=self._credential_lock
             )
             self._workspace_credentials[workspace_id] = store
         return store
@@ -546,10 +555,10 @@ class Client:
         resolved image may be removed once no sandbox uses it, so it is never
         kept.
 
-        Thunder picks the image's form from the sandbox it is for: the VM
-        image, which boots as the whole VM with the image's own systemd as
-        PID 1, or with ``timing_sensitive`` the container image, which gVisor
-        runs. A form that doesn't match the sandbox is refused here.
+        The image is prepared for the sandbox it is for: to boot as the whole
+        VM, or, with ``timing_sensitive``, to run as a gVisor container. An
+        image prepared for the other kind is refused here; a snapshot keeps
+        its own form, and the API refuses a restore it doesn't support.
 
         READY means the image's configuration (ENTRYPOINT, CMD, WORKDIR) is
         recorded too; until then Thunder reports it BUILDING. ``spec``
@@ -570,10 +579,10 @@ class Client:
         if timeout_sec is not None and timeout_sec <= 0:
             raise InvalidRequestError("image timeout_sec must be positive or None")
         workspace_id = await self._resolve_workspace(workspace)
-        scope = {} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id}
+        scope = workspace_scope(workspace_id)
         deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
-        # Never "mode": the API derives the image's form from the SDK's
-        # version and timing_sensitive, and refuses one that disagrees.
+        # Never "mode": the image's form follows sdkVersion and
+        # timing_sensitive.
         mode_fields: dict[str, object] = {"sdkVersion": __version__}
         if timing_sensitive:
             mode_fields["timing_sensitive"] = True
@@ -593,7 +602,7 @@ class Client:
                 response = await self._request(
                     "GET",
                     f"/sandbox-images/{quote(image._snapshot_id or '', safe='')}",
-                    query=scope,
+                    query=_image_read_query(workspace_id),
                     timeout=self._request_timeout(deadline),
                 )
             elif image._source == "registry":
@@ -628,7 +637,7 @@ class Client:
                 context = await asyncio.to_thread(
                     _create_canonical_build_context,
                     image._context_directory,
-                    self.config.paths.image_build_contexts,
+                    self._config.paths.image_build_contexts,
                 )
                 request_body = {
                     "recipe_hash": context.recipe_hash,
@@ -673,10 +682,9 @@ class Client:
         finally:
             if context is not None:
                 await asyncio.to_thread(context.close)
-        # The variant must be the one the sandbox boots. A container image for
-        # a VM sandbox means the API took this SDK for one older than 1.0.0.
-        # A snapshot's form is the snapshot's own, not built for this create:
-        # the API refuses a restore it doesn't support.
+        # The form must be the one the sandbox boots. A container image for a
+        # VM sandbox means the API took this SDK for one older than 1.0.0. A
+        # snapshot's form is its own, not prepared for this create.
         if image._source == "snapshot":
             return resolved
         if timing_sensitive and resolved.vm:
@@ -789,7 +797,7 @@ class Client:
                 asyncssh.SFTPError,
             ) as error:
                 raise ConnectionError(
-                    f"the image builder rejected the SFTP upload: {error}"
+                    f"Thunder rejected the image build-context upload: {error}"
                 ) from error
             # A timeout is the upload's window running out, or the connection's
             # own (connect_timeout), which is retried like any other failure.
@@ -850,11 +858,7 @@ class Client:
     ) -> "_ResolvedImage":
         from .image import _ResolvedImage
 
-        # Without the selector, an image only a private workspace lists is not
-        # found while it builds.
-        scope: dict[str, object] = (
-            {} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id}
-        )
+        query = _image_read_query(workspace_id)
         delay = 1.0
         retry_after = 0.0
         failing_since: float | None = None
@@ -898,7 +902,7 @@ class Client:
                 response = await self._request(
                     "GET",
                     f"/sandbox-images/{quote(image_id, safe='')}",
-                    query=scope,
+                    query=query,
                     timeout=self._request_timeout(deadline),
                 )
             except (ConnectionError, RetryableError) as exc:

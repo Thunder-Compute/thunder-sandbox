@@ -2,8 +2,8 @@
 
 One key is generated on this machine and never leaves it. Thunder signs its
 public half into a certificate that every sandbox in one workspace accepts, so
-a machine that created no sandbox can still reach them all. A guest trusts only
-its own workspace, so each workspace has its own certificate over that key.
+a machine that created no sandbox can still reach them all. A sandbox trusts
+only its own workspace, so each workspace has its own certificate over that key.
 
 The credential is cached under TNR_HOME so it survives across processes, but
 only ever as an optimisation: a read-only home or a container with no writable

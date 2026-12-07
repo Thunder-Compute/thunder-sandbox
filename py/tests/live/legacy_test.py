@@ -45,7 +45,7 @@ def test_attaches_with_its_channel(legacy: tuple[str, thunder.Sandbox]) -> None:
     shape, sandbox = legacy
     info = sandbox.info
     assert info.status is thunder.SandboxStatus.READY
-    assert not info.vm and not info.timing_sensitive and not info.gateway_enabled
+    assert not info.timing_sensitive and not info._gateway_enabled
     assert (info.image_id is not None) == (shape == "container")
     assert type(channel(sandbox)) is SHAPES[shape][1]
 

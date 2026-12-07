@@ -1,4 +1,5 @@
-"""The channel of a container sandbox, through its guest VM. Deprecated."""
+"""The channel of a sandbox from before SDK 1.0 with an image, which runs as a
+container in its VM. Deprecated."""
 
 from __future__ import annotations
 
@@ -17,7 +18,8 @@ from .spec import (
 
 
 class SSHDockerChannel(_SSHChannelBase):
-    """Commands and files of a container sandbox, through its guest VM. Deprecated.
+    """Commands and files of a sandbox from before SDK 1.0 with an image, which
+    runs as a container in its VM. Deprecated.
 
     Fixed behaviour beyond the support table:
 
@@ -38,7 +40,7 @@ class SSHDockerChannel(_SSHChannelBase):
     - Transfers read and write as root in the container, and follow the
       transfer rules in ``spec``: uploads unpack with BusyBox ``tar``, owned
       by 0:0, keeping times to the second (as 0.9.0's SCP did). The image
-      needs no tools: BusyBox is mounted into it.
+      needs no tools of its own: the SDK uses the container's BusyBox.
     """
 
     name = "ssh-docker"
@@ -101,8 +103,8 @@ class SSHDockerChannel(_SSHChannelBase):
 
     def _unpack_command(self, stage: str) -> str:
         # As root in the container, with its BusyBox tar: each entry keeps
-        # the archive's owner (0:0) and its whole mode. (The VM's docker has
-        # no `docker cp -`.)
+        # the archive's owner (0:0) and its whole mode. (The sandbox's docker
+        # has no `docker cp -`.)
         return shlex.join((
             "sudo", "--non-interactive", "docker", "exec", "--interactive", "--user", "0",
             _CONTAINER_NAME, _CONTAINER_BUSYBOX, "tar", "-x", "-p", "-f", "-", "-C", stage,
@@ -127,6 +129,6 @@ class SSHDockerChannel(_SSHChannelBase):
             )
             if result.returncode == 0:
                 break
-        # Always flush the VM resolver too, even if the container lacks
+        # Always flush the VM's resolver too, even if the container lacks
         # resolvectl or permission to flush its own cache.
-        await self._flush_guest_dns()
+        await self._flush_dns()

@@ -147,9 +147,12 @@ class ExecHandle(abc.ABC):
 
     @abc.abstractmethod
     async def cleanup(self) -> None:
-        """Wait for the process to end, then remove its state and captured output.
+        """Wait for the process to end, then remove its captured output.
 
-        Without a PTY only: a PTY process raises ``io.UnsupportedOperation``.
+        The gRPC channel keeps the process's record, so ``poll`` and
+        ``attach`` still find it (see ``ExecutionChannel.exec``); the SSH
+        channels remove that too. Without a PTY only: a PTY process raises
+        ``io.UnsupportedOperation``.
         """
 
 
@@ -207,7 +210,7 @@ class ExecutionChannel(abc.ABC):
     #: name the kind of sandbox instead (``kind``).
     name: ClassVar[str]
     #: The kind of sandbox this channel reaches, as error messages name it,
-    #: such as "a VM-root sandbox".
+    #: such as "a sandbox without an image".
     kind: ClassVar[str]
     exec_support: ClassVar[SupportTable]
     upload_support: ClassVar[SupportTable]
@@ -269,14 +272,26 @@ class ExecutionChannel(abc.ABC):
         ``UnsupportedFeatureError``."""
         raise UnsupportedFeatureError(f"{self.kind} can't open tunnels")
 
+    def ssh_user(self) -> str:
+        """The account to log in as with the system's ``ssh``, through a
+        tunnel to port 22. Only the gRPC channel opens tunnels, so only it
+        answers; other channels raise ``UnsupportedFeatureError``."""
+        raise UnsupportedFeatureError(f"{self.kind} can't be reached with ssh")
+
+    async def absolute(self, path: str) -> str:
+        """``path`` made absolute: a relative one starts from ``/``, unless a
+        channel says otherwise. Requests take absolute paths, so the public
+        layer applies this to transfer paths and ``workdir`` first."""
+        return path if path.startswith("/") else "/" + path
+
     @abc.abstractmethod
     async def after_network_policy_change(self) -> None:
         """Run once the API has confirmed a new network policy is enforced.
 
         Internal: the SDK calls it at the end of a policy update, never the
-        caller. The SSH channels flush DNS caches in the sandbox, best effort:
+        caller. Every channel flushes DNS caches in the sandbox, best effort:
         a resolver that can't be flushed is left as it is, and only a lost
-        connection raises. A channel with nothing to do returns at once.
+        connection raises.
         """
 
     @abc.abstractmethod
@@ -292,8 +307,9 @@ class ExecutionChannel(abc.ABC):
     async def _attach(self, exec_id: str) -> ExecHandle: ...
 
     async def _attach_image_command(self) -> ExecHandle:
-        # Only VM and timing-sensitive sandboxes record a command, and a channel
-        # that reaches them overrides this; the rest have none.
+        # The channels that reach a sandbox with an image command (gRPC, and
+        # SSH for timing-sensitive sandboxes from before SDK 1.0) override
+        # this; sandboxes the others reach have none.
         raise NotFoundError(f"{self.kind} has no image command")
 
     @abc.abstractmethod

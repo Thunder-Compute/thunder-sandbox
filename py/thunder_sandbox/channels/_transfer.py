@@ -1,4 +1,5 @@
-"""Local publication primitives for reconnectable file transfers."""
+"""Helpers for reconnectable file transfers: transfer paths, the tar archives
+that carry them, and publishing on the local side."""
 
 from __future__ import annotations
 
@@ -6,7 +7,6 @@ import io
 import os
 import posixpath
 import queue
-import shutil
 import tarfile
 import threading
 from collections.abc import Iterator
@@ -37,13 +37,6 @@ def parse_transfer_path(path: str, *, separator: str) -> ParsedTransferPath:
         else stripped.rstrip(separator).rsplit(separator, 1)[-1]
     )
     return ParsedTransferPath(stripped, contents_only, name)
-
-
-def remove_local_transfer_path(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    elif path.exists() or path.is_symlink():
-        path.unlink()
 
 
 STAGE_PREFIX = ".thunder-transfer-"
@@ -426,6 +419,5 @@ __all__ = [
     "STAGE_PREFIX",
     "nearest_existing_directory",
     "publish_local",
-    "remove_local_transfer_path",
     "write_upload_archive",
 ]

@@ -1,16 +1,15 @@
 """What the execution channels that reach a sandbox over SSH share.
 
-Each kind of sandbox reached this way has its own channel:
+They serve only sandboxes created before SDK 1.0, each kind with its own
+channel; every sandbox created with SDK 1.0 or later uses the gRPC channel.
 
 - ``SSHChannel`` (``ssh_channel``): a timing-sensitive sandbox, its image as a
   gVisor container. The SDK logs in as root and runs commands directly in it.
-  (VM-root sandboxes, which boot their image as the whole VM, use only the
-  gRPC channel.)
-- ``SSHDockerChannel`` (``ssh_docker_channel``): a container sandbox. Commands
-  and files go through ``docker exec`` and ``docker cp`` into the
-  ``thunder-sandbox`` container.
-- ``SSHHostChannel`` (``ssh_host_channel``): a sandbox with no image, which is
-  deprecated. Commands run on the guest as the SSH user.
+- ``SSHDockerChannel`` (``ssh_docker_channel``): a sandbox with an image, which
+  runs as a container in its VM. Commands and files go through
+  ``docker exec`` into the ``thunder-sandbox`` container.
+- ``SSHHostChannel`` (``ssh_host_channel``): a sandbox with no image. Commands
+  run on its VM as the SSH user.
 
 All three are deprecated in favour of the gRPC channel. They keep the
 behaviour of thunder-sandbox 0.9.0, with three exceptions:
@@ -30,8 +29,8 @@ limit, and get ``/dev/null`` as stdin: ``stdin=True`` is unsupported.
 
 They share one transport: a single SSH connection, reused and reopened after
 a loss, carrying at most ``SESSION_SLOTS`` sessions at a time. A command
-without a PTY runs as a durable job whose state lives in files on the guest,
-so it outlives the connection that started it.
+without a PTY runs as a durable job whose state lives in files in the
+sandbox, so it outlives the connection that started it.
 """
 
 from __future__ import annotations
@@ -600,8 +599,8 @@ class _SSHChannelBase(ExecutionChannel):
     _unpacks_without_directory_times: ClassVar[bool] = False
 
     def _unpack_command(self, stage: str) -> str:
-        """Unpacks a tar stream from stdin into ``stage``: as root, files keep
-        the archive's owner (0:0) and their whole mode."""
+        """Unpacks a tar stream from stdin into ``stage``, as the SSH user: as
+        root, files keep the archive's owner (0:0) and their whole mode."""
         return shlex.join(("tar", "-x", "-p", "-f", "-", "-C", stage))
 
     async def _remove_stage(self, stage: str) -> None:
@@ -662,14 +661,12 @@ class _SSHChannelBase(ExecutionChannel):
                 await self._remove_stage(staged["stage"])
         return TransferResult(staged["target"])
 
-    async def _cleanup_remote_paths(self, *paths: str, privileged: bool = False) -> None:
+    async def _cleanup_remote_paths(self, *paths: str) -> None:
         deadline = time.monotonic() + TRANSFER_CLEANUP_GRACE_SECONDS
         expires = self._deadline()
         if expires is not None:
             deadline = min(deadline, expires)
         command = "rm -rf -- " + " ".join(shlex.quote(path) for path in paths)
-        if privileged:
-            command = "sudo --non-interactive " + command
         with suppress(Exception):
             await self._run(
                 command,
@@ -731,15 +728,15 @@ class _SSHChannelBase(ExecutionChannel):
     # ------------------------------------------------------------ network
 
     async def after_network_policy_change(self) -> None:
-        # The guest VM's resolver may still hold answers from before the
+        # The sandbox's resolver may still hold answers from before the
         # policy; flush it so new lookups see the new policy.
-        await self._flush_guest_dns()
+        await self._flush_dns()
 
-    async def _flush_guest_dns(self) -> None:
+    async def _flush_dns(self) -> None:
         # Best effort: a resolver without resolvectl keeps its cache.
         await self._run(
             "sudo --non-interactive resolvectl flush-caches",
-            name=f"sandbox {self._sandbox_id} VM DNS cache flush",
+            name=f"sandbox {self._sandbox_id} DNS cache flush",
             check=False,
         )
 
@@ -750,8 +747,8 @@ class _SSHChannelBase(ExecutionChannel):
 class _JobHandle(ExecHandle):
     """A process launched as a durable job: it outlives the connection that started it.
 
-    Its status and output live in files on the VM, so every read is a short
-    command that reconnects and resends after a loss.
+    Its status and output live in files in the sandbox, so every read is a
+    short command that reconnects and resends after a loss.
     """
 
     def __init__(self, channel: "_SSHChannelBase", spec: JobSpec, status: JobStatus) -> None:

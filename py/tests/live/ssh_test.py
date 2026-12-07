@@ -38,7 +38,7 @@ def test_ssh_through_the_tunnel(sandbox: thunder.Sandbox, mode: str) -> None:
 
 def test_the_tunnel_proxy_reports_a_closed_port(sandbox: thunder.Sandbox, mode: str) -> None:
     if mode != "vm":
-        pytest.skip("only VM-root sandboxes open tunnels")
+        pytest.skip("runs on VM-root sandboxes only")
     result = subprocess.run(
         [sys.executable, "-m", "thunder_sandbox.tunnel", sandbox.id, "1"],
         input=b"", capture_output=True, timeout=60, check=False,

@@ -155,7 +155,9 @@ for line in command.stdout:          # follows it, as docker logs -f does
 
 `RestartPolicy.NO` (the default) runs the command at most once, `TO_EXIT` runs
 it again after an interruption until it exits on its own, and `ALWAYS` runs it
-again after every exit. The sandbox stays up whatever the command does.
+again after every exit. The sandbox stays up whatever the command does. Under
+`ALWAYS` the command never ends, so `command.wait()` and `command.stdout.read()`
+don't return; follow its output line by line, as above.
 
 ## Running commands
 
@@ -203,8 +205,10 @@ sandbox.filesystem.upload("./src/.", "/app")             # the contents only
 sandbox.filesystem.download("/app/results", "./results")
 ```
 
-Relative sandbox paths start from `/`, and `~` isn't expanded. Uploads belong to
-root unless `user` and `group` say otherwise. Nothing changes at the
+Relative sandbox paths, here and in `exec`'s `workdir`, start from `/` (on a
+sandbox created without an image before SDK 1.0, from the default user's home),
+and `~` isn't expanded. Uploads belong to root unless `user` and `group` say
+otherwise. Nothing changes at the
 destination until the whole transfer has arrived.
 
 ### Snapshots
@@ -226,10 +230,9 @@ sandbox started from it boots afresh and runs that command again. Files being
 written while it is taken may be caught part-way. The filesystem is captured a
 few seconds after `snapshot()` returns, so writes made right after it may or
 may not be included; once `Snapshot.wait_until_ready()` returns, later writes
-are not. `create` waits for the
-snapshot to be taken, as for an image build, and `wait_until_ready` allows the
-restore extra time on top of its timeout. A restored sandbox gets at least the
-snapshotted sandbox's storage.
+are not. `create` waits for the snapshot to be taken, as for an image build, and
+`wait_until_ready` allows the restore extra time on top of its timeout. A
+restored sandbox gets at least the snapshotted sandbox's storage.
 
 `thunder.Snapshot` follows one:
 
@@ -243,8 +246,7 @@ for snapshot in thunder.Snapshot.list():
     print(snapshot.id, snapshot.name, snapshot.status)
 ```
 
-Only sandboxes started from an image can be snapshotted. The API refuses a
-snapshot or a restore it doesn't support.
+The API refuses a snapshot or a restore it doesn't support.
 
 ## Network
 
@@ -282,8 +284,8 @@ with sandbox.network.connect(8080) as tunnel:
 
 The connection rides out network failures between your machine and the
 sandbox for up to about four and a half minutes, delivering every byte once
-and in order; after that, reads and writes raise `ConnectionError`. Only
-sandboxes that boot their image as a VM support it.
+and in order; after that, reads and writes raise `ConnectionError`. Sandboxes
+created before SDK 1.0 don't support it and raise `UnsupportedFeatureError`.
 
 ## Workspaces
 
@@ -331,6 +333,7 @@ Every error is a `thunder.ThunderError` with the API's `code`, the HTTP
 | `RateLimitError`, `ServiceUnavailableError` | Thunder is busy; the SDK retries briefly where that is safe, then raises |
 | `SandboxFailedError`, `SandboxTimeoutError` | A sandbox or process failed, or a wait ran out |
 | `SnapshotFailedError` | A snapshot failed and can't be used |
+| `UnsupportedFeatureError` | The sandbox can't do this, such as a tunnel to one created before SDK 1.0 |
 
 ## Development
 

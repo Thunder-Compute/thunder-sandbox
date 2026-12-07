@@ -42,12 +42,13 @@ class RestartPolicy(str, Enum):
     NO = "no"
     #: Run to completion: again after a run is interrupted or killed by a
     #: signal (the sandbox restarting, the OOM killer), until one exits on
-    #: its own, whatever its code; then not again. Reruns wait as for
-    #: ``ALWAYS``.
+    #: its own, whatever its code, or fails to start; then not again. Reruns
+    #: wait as for ``ALWAYS``.
     TO_EXIT = "to_exit"
     #: Run again after every exit or interruption, and after the sandbox
     #: restarts. Reruns wait 1 second, doubling to 60, and the wait starts
-    #: over after a run that lasted a minute.
+    #: over after a run that lasted a minute. The command never ends, so
+    #: waiting for it, or reading its output to the end, doesn't return.
     ALWAYS = "always"
 
 
@@ -123,6 +124,11 @@ class NetworkPolicy:
 MAIN_WORKSPACE_ID = "main"
 
 
+def workspace_scope(workspace_id: str) -> dict[str, str]:
+    """The query or body fields that select a workspace: none for main."""
+    return {} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id}
+
+
 @dataclass(frozen=True)
 class Workspace:
     """A workspace the caller can access.
@@ -185,19 +191,11 @@ class SandboxInfo:
     failure_code: str | None = None
     failure: str | None = None
     image_id: str | None = None
-    network_policy_generation: int | None = None
-    desired_network_policy_generation: int | None = None
     queued: bool = False
     workspace_id: str = MAIN_WORKSPACE_ID
     stopped_at: datetime | None = None
     ready_at: datetime | None = None
-    # True when commands run as root in the sandbox's own environment, with
-    # no container around it: a sandbox that boots its image as the whole VM,
-    # or a timing-sensitive one.
-    vm: bool = False
-    # True for a sandbox created with timing_sensitive, which runs its image
-    # as a gVisor container with its GPUs passed through rather than
-    # virtualized.
+    # True for a sandbox created with ``timing_sensitive=True``.
     timing_sensitive: bool = False
     # The image's command as the sandbox runs it, after create's overrides.
     # ``restart`` is None when Thunder recorded no command: container and
@@ -207,11 +205,17 @@ class SandboxInfo:
     cmd: tuple[str, ...] = ()
     workdir: str | None = None
     restart: RestartPolicy | None = None
-    # Whether the sandbox can be reached through Thunder's gateways. Only
-    # while it is ready.
-    gateway_enabled: bool = False
-    # Where its SSH server is, for the channels that use it. Internal.
+    # The fields below are internal.
+    # Where its SSH server is, for the channels that use it.
     _ssh: _SSHEndpoint | None = field(default=None, repr=False, compare=False)
+    # Whether the sandbox can be reached through Thunder's gateways: one
+    # created with SDK 1.0 or later, while it is ready.
+    _gateway_enabled: bool = field(default=False, repr=False, compare=False)
+    # The network policy generation last enforced, and the one last accepted.
+    _network_policy_generation: int | None = field(default=None, repr=False, compare=False)
+    _desired_network_policy_generation: int | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 # ============================================================ metrics

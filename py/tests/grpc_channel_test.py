@@ -13,7 +13,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from thunder_sandbox._common.exceptions import SandboxFailedError, ServiceUnavailableError
+from thunder_sandbox._common.exceptions import (
+    AuthenticationError,
+    ConflictError,
+    ConnectionError,
+    RateLimitError,
+    SandboxFailedError,
+    ServiceUnavailableError,
+)
 from thunder_sandbox.channels.spec import ExecState, ExecStatus, ExitReason, UploadRequest
 
 try:
@@ -177,6 +184,121 @@ class TokenTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(kept, direct._SKEWED_TOKEN_LIFETIME_SEC - direct.TOKEN_REFRESH_MARGIN_SEC)
 
 
+    def source(self, *answers: Any) -> Any:
+        assert direct is not None
+        client = mock.Mock()
+        client._request = mock.AsyncMock(side_effect=list(answers))
+        return direct._TokenSource(client, lambda: mock.Mock(id="sbx-1", workspace_id="w"))
+
+    def issued(self, minutes: int = 15) -> dict[str, str]:
+        expires = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+        return {"token": f"t{minutes}", "expiresAt": expires.isoformat()}
+
+    async def test_a_renewal_that_cant_be_made_keeps_a_valid_token(self) -> None:
+        assert direct is not None
+        tokens = self.source(self.issued(), ConnectionError("down"), self.issued(14))
+        with mock.patch.object(direct.time, "monotonic", return_value=1000.0):
+            self.assertEqual(await tokens.get(), "t15")
+        due = tokens._renew_at + 1
+        with mock.patch.object(direct.time, "monotonic", return_value=due):
+            self.assertEqual(await tokens.get(), "t15")
+            # The next call tries again.
+            self.assertEqual(await tokens.get(), "t14")
+
+    async def test_an_expired_token_is_not_kept(self) -> None:
+        assert direct is not None
+        tokens = self.source(self.issued(), ConnectionError("down"))
+        with mock.patch.object(direct.time, "monotonic", return_value=1000.0):
+            await tokens.get()
+        with mock.patch.object(direct.time, "monotonic", return_value=tokens._expires_at):
+            with self.assertRaises(direct._GatewayUnavailable):
+                await tokens.get()
+
+    async def test_a_renewal_asked_for_is_not_skipped(self) -> None:
+        # After a refusal the cached token is no good.
+        assert direct is not None
+        tokens = self.source(self.issued(), ConnectionError("down"))
+        await tokens.get()
+        with self.assertRaises(direct._GatewayUnavailable):
+            await tokens.get(renew=True)
+
+
+@needs_grpc
+class ApiRequestTest(unittest.IsolatedAsyncioTestCase):
+    """How a call's requests to the API (token, gateways) fail."""
+
+    async def request(self, *answers: Any) -> Any:
+        assert direct is not None
+        client = mock.Mock()
+        client._request = mock.AsyncMock(side_effect=list(answers))
+        return await direct._api_request(client, lambda: mock.Mock(id="sbx-1"), "POST", "/x")
+
+    async def test_what_may_pass_is_retried(self) -> None:
+        assert direct is not None
+        for error in (
+            ConnectionError("reset"),
+            ServiceUnavailableError("busy", code="service_unavailable", status=503),
+            RateLimitError("slow down", status=429),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with self.assertRaises(direct._GatewayUnavailable) as caught:
+                    await self.request(error)
+                self.assertIs(caught.exception.__cause__, error)
+
+    async def test_a_sandbox_not_ready_is_retried_while_it_runs(self) -> None:
+        assert direct is not None
+        not_ready = ConflictError("not ready", code="sandbox_not_ready", status=409)
+        for status in ({"status": "ready"}, {"status": "created"}, ConnectionError("down")):
+            with self.subTest(status=status):
+                with self.assertRaises(direct._GatewayUnavailable):
+                    await self.request(not_ready, status)
+
+    async def test_a_stopped_sandbox_fails_at_once(self) -> None:
+        not_ready = ConflictError("stopped", code="sandbox_not_ready", status=409)
+        for status in ("finished", "failed"):
+            with self.subTest(status=status):
+                with self.assertRaisesRegex(SandboxFailedError, "no longer running"):
+                    await self.request(not_ready, {"status": status})
+
+    async def test_other_refusals_are_raised_as_they_came(self) -> None:
+        for error in (
+            ConflictError("other", code="something_else", status=409),
+            AuthenticationError("bad token", status=401),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with self.assertRaises(type(error)) as caught:
+                    await self.request(error)
+                self.assertIs(caught.exception, error)
+
+
+@needs_grpc
+class RetryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_call_waits_out_an_api_outage(self) -> None:
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        connection = mock.Mock(users=0, dropped=False)
+        channel._select = mock.AsyncMock(  # type: ignore[method-assign]
+            side_effect=[direct._GatewayUnavailable("down"), direct._GatewayUnavailable("down"), connection]
+        )
+        channel._metadata = mock.AsyncMock(return_value=())  # type: ignore[method-assign]
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+            answer = await channel._unary("a call", mock.AsyncMock(return_value="done"))
+        self.assertEqual(answer, "done")
+        self.assertEqual(channel._select.await_count, 3)
+
+    async def test_a_token_that_cant_be_renewed_yet_is_retried(self) -> None:
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        channel._tokens.get = mock.AsyncMock(  # type: ignore[method-assign]
+            side_effect=direct._GatewayUnavailable("down")
+        )
+        channel._recover = mock.AsyncMock()  # type: ignore[method-assign]
+        retry = direct._Retry(channel, "a call")
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+            await retry.failed(rpc_error(grpc.StatusCode.UNAUTHENTICATED))
+        channel._recover.assert_awaited_once()
+
+
 def rpc_error(code: Any) -> Any:
     assert direct is not None
     return grpc.aio.AioRpcError(code, grpc.aio.Metadata(), grpc.aio.Metadata(), details="no")
@@ -241,11 +363,12 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
             await self.listing(error)
         self.assertIs(caught.exception.__cause__, error)
 
-    async def test_another_outage_at_the_api_is_raised_as_it_came(self) -> None:
+    async def test_another_outage_at_the_api_is_retried_too(self) -> None:
+        assert direct is not None
         error = ServiceUnavailableError("busy", code="service_unavailable", status=503)
-        with self.assertRaises(ServiceUnavailableError) as caught:
+        with self.assertRaises(direct._GatewayUnavailable) as caught:
             await self.listing(error)
-        self.assertIs(caught.exception, error)
+        self.assertIs(caught.exception.__cause__, error)
 
 
 @needs_grpc

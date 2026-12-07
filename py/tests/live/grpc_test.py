@@ -1,6 +1,6 @@
-"""A VM-root sandbox reached through Thunder's gateways (the gRPC channel).
+"""A sandbox reached through Thunder's gateways (the gRPC channel).
 
-VM-root sandboxes only: they always use the gRPC channel once ready.
+Runs on VM-root sandboxes, which always use the gRPC channel once ready.
 """
 
 from __future__ import annotations
@@ -32,8 +32,8 @@ def _grpc(sandbox: thunder.Sandbox) -> GRPCChannel:
 
 
 def test_a_ready_vm_root_sandbox_uses_grpc(vm: thunder.Sandbox) -> None:
-    assert vm.info.vm and not vm.info.timing_sensitive
-    assert vm.info.gateway_enabled
+    assert not vm.info.timing_sensitive
+    assert vm.info._gateway_enabled
     _grpc(vm)
     # Another client finds it the same way.
     assert isinstance(channel(thunder.Sandbox.from_id(vm.id)), GRPCChannel)

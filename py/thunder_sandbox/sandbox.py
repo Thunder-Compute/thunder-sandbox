@@ -2,7 +2,7 @@
 ``network`` namespaces.
 
 Lifecycle goes through the REST API. Processes and files go through the
-sandbox's execution channel, picked once when the handle is built.
+sandbox's execution channel, chosen on first use and kept.
 
 Every method that does I/O comes in two forms: ``x()`` blocks, and
 ``await x_async()`` doesn't. Both run on the SDK's bridge (``_sync``), so a
@@ -49,6 +49,7 @@ from ._common.types import (
     SandboxStatus,
     _SSHEndpoint,
     _SSHJump,
+    workspace_scope,
 )
 from ._sync import BlockingIterator, bridge, on_bridge, on_bridge_iterator
 from .channels import ExecutionChannel
@@ -96,13 +97,13 @@ class Sandbox:
         self._info = info
         self._channel: ExecutionChannel | None = None
         # The kind chosen first, which a replacement after _close_connection
-        # keeps: by then gateway_enabled may be false (a finished sandbox).
+        # keeps: by then _gateway_enabled may be false (a finished sandbox).
         self._channel_kind: _ChannelType | None = None
         # Added to wait_until_ready's timeout for a sandbox this handle
         # created from a snapshot: its disk is restored before it boots.
         self._restore_budget_sec = 0.0
-        self.filesystem = Filesystem(self)
-        self.network = Network(self)
+        self._filesystem = Filesystem(self)
+        self._network = Network(self)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -139,8 +140,7 @@ class Sandbox:
         # create, never cached: a resolved image may be removed once no
         # sandbox uses it. The start sends ``image_id`` and the command
         # overrides as given (see ``_command_fields``); the API merges them
-        # into the image's config for this sandbox. ``Sandbox.vm`` reads what
-        # the API reports actually started.
+        # into the image's config for this sandbox.
         restart = _validate_create(
             image=image, entrypoint=entrypoint, cmd=cmd, workdir=workdir,
             restart=restart, name=name, env=env, timeout_sec=timeout_sec,
@@ -178,7 +178,7 @@ class Sandbox:
             "client_capabilities": {"proxy_jump": True},
             **resolved_client._start_attribution(),
             **({"queue": True} if queue else {}),
-            **({"workspace_id": workspace_id} if workspace_id != MAIN_WORKSPACE_ID else {}),
+            **workspace_scope(workspace_id),
             "spec": spec,
             "env": dict(env or {}),
             "lifetime": {
@@ -435,12 +435,8 @@ class Sandbox:
                 f"sandbox {self.id} did not become ready within "
                 f"{timeout_sec + self._restore_budget_sec:g} seconds"
             )
-        if self.status == SandboxStatus.READY:
-            return self
-        raise SandboxFailedError(
-            f"sandbox {self.id} did not become ready (status: {self.status.value})"
-            + (f": {self._info.failure}" if self._info.failure else "")
-        )
+        self._raise_unless_ready()
+        return self
 
     def wait_until_ready(self, *, timeout_sec: float | None = 300) -> Sandbox:
         """Wait for the sandbox to start, without checking application health.
@@ -571,11 +567,6 @@ class Sandbox:
         return self._info.image_id
 
     @property
-    def vm(self) -> bool:
-        """Whether the API reports the sandbox started as a VM."""
-        return self._info.vm
-
-    @property
     def workspace_id(self) -> str:
         """The workspace it belongs to: ``main`` or a ``ws-`` ID."""
         return self._info.workspace_id
@@ -585,6 +576,17 @@ class Sandbox:
         """Whether it is waiting in Thunder's queue for capacity, as last
         read."""
         return self._info.queued
+
+    @property
+    def filesystem(self) -> Filesystem:
+        """Copies files in and out of the sandbox."""
+        return self._filesystem
+
+    @property
+    def network(self) -> Network:
+        """Reads and replaces the sandbox's outbound network policy, and
+        opens tunnels and SSH credentials."""
+        return self._network
 
     @property
     def info(self) -> SandboxInfo:
@@ -682,9 +684,8 @@ class Sandbox:
     ) -> Process[str] | Process[bytes]:
         """Awaitable form of ``exec``."""
         channel = await self._get_channel()
-        if workdir is not None and isinstance(channel, SSHHostChannel):
-            # Image-less sandboxes resolve a relative workdir from the SSH
-            # user's home, as through 0.9.0; requests take absolute paths.
+        if isinstance(workdir, str) and workdir:
+            # Requests take absolute paths; the channel resolves a relative one.
             workdir = await channel.absolute(workdir)
         # Validated before anything is sent; the client picks the exec ID, so
         # a retried start finds the process it already started.
@@ -800,10 +801,11 @@ class Sandbox:
 
         - ``args[0]`` is the executable; a bare name is looked up in ``PATH``.
           To use a shell, run one: ``exec("sh", "-c", "...")``.
-        - ``workdir``: an absolute path. Default: the sandbox's working
+        - ``workdir``: the directory to start in. A relative path starts
+          from ``/``, as transfer paths do. Default: the sandbox's working
           directory (``create``'s ``workdir``, else the image's WORKDIR, else
-          ``/``). On an image-less sandbox, a relative one resolves from the
-          default user's home, as through 0.9.0.
+          ``/``). On a sandbox created without an image before SDK 1.0, both
+          start from the default user's home instead.
         - ``env``: set on top of the sandbox's environment. Values are
           strings; to remove a variable, run the command through
           ``env -u NAME``.
@@ -813,9 +815,9 @@ class Sandbox:
         - ``umask``: the process's umask. Default ``0o022``.
         - ``pty``: run in a terminal. Its stdin is the terminal, stdout carries
           all output, and stderr is empty. Needs both streams captured and no
-          ``retain``. On a VM-root sandbox it survives lost connections like
-          any process; on a timing-sensitive sandbox, or one from before SDK
-          1.0, it ends with the connection that started it.
+          ``retain``. On a sandbox created with SDK 1.0 or later it survives
+          lost connections like any process; on one from before SDK 1.0, it
+          ends with the connection that started it.
         - ``pty_rows``, ``pty_cols``: the terminal's size, 1 to 65535; it can
           change later with ``Process.resize``. Default 24 by 80.
           ``pty_term``: ``TERM``, unless ``env`` sets it. Default
@@ -829,13 +831,12 @@ class Sandbox:
           ``Process.cleanup``, so it can still be read through
           ``get_process``. Without a PTY only. Default False: the output is
           removed once the process has ended and every captured stream has
-          been read to the end. On a VM-root sandbox that happens 4 minutes
-          later, and output never read to the end is removed an hour after
-          the process ended. On a timing-sensitive sandbox, or one from
-          before SDK 1.0, it happens at once, and
-          output never read to the end is removed when the ``Process`` is
-          garbage-collected after the process ended, while the SDK is still
-          running.
+          been read to the end. On a sandbox created with SDK 1.0 or later
+          that happens 4 minutes later, and output never read to the end is
+          removed an hour after the process ended. On one from before SDK
+          1.0 it happens at once, and output never read to the end is
+          removed when the ``Process`` is garbage-collected after the process
+          ended, while the SDK is still running.
         - ``timeout_sec``: once it has run this long, the process is
           terminated as by ``Process.terminate`` and ends ``TIMED_OUT``.
           Enforced in the sandbox, so it holds without a client. Default: no
@@ -907,9 +908,8 @@ class Sandbox:
     ) -> Process[str] | Process[bytes]:
         """Reattach to a process by its ID, possibly from another client.
 
-        A PTY process on a timing-sensitive sandbox, or one from before SDK
-        1.0, can't be reattached once the connection that started it is
-        lost: ``NotFoundError``."""
+        A PTY process on a sandbox from before SDK 1.0 can't be reattached
+        once the connection that started it is lost: ``NotFoundError``."""
         return bridge().run(self.get_process_async(process_id, text=text))
 
     @overload
@@ -969,61 +969,60 @@ class Sandbox:
     # ------------------------------------------------------------ internals
 
     async def _get_channel(self) -> ExecutionChannel:
-        """The sandbox's channel, chosen once from what the sandbox is and kept.
+        """The sandbox's channel, chosen once, when the sandbox is ready, and
+        kept.
 
-        - gRPC, through Thunder's gateways, for a sandbox that boots its image
-          as the whole VM (VM-root): the API reports ``vm`` without
-          ``timing_sensitive``. Only gRPC, whether or not it is ready yet: a
-          call to one that isn't ready, or whose gateway route isn't up yet,
-          is retried as any unreachable call is (see ``grpc_channel``).
-        - For a timing-sensitive (gVisor) sandbox, gRPC if the API reports
-          ``gateway_enabled`` (one from SDK 1.0.0 or newer, which runs a guest
-          daemon beside its SSH server), else SSH as root in the sandbox's
-          own environment. ``gateway_enabled`` is known only once the
-          sandbox is ready, and neither channel reaches it before then, so
-          a call made earlier waits for the sandbox's startup to end first,
-          for up to ``CHANNEL_STARTUP_TIMEOUT_SECONDS``, plus the restore's
-          budget for a sandbox this handle restored from a snapshot (the
-          same as ``wait_until_ready``'s default): a queued sandbox has no
-          scheduling timeout of its own. It raises ``SandboxTimeoutError``
-          if the sandbox is still starting then, and
-          ``SandboxFailedError`` if startup ended other than ready; neither
-          chooses a channel, so a later call chooses again.
-        - Of sandboxes from before SDK 1.0, one with an image runs it as a
-          container in its VM (SSH-Docker), and one without runs on the VM
-          itself (SSH-Host).
+        Neither kind of channel reaches a sandbox before it is ready, so a
+        call made earlier first waits for its startup to end, for up to
+        ``CHANNEL_STARTUP_TIMEOUT_SECONDS``, plus the restore's budget for a
+        sandbox this handle restored from a snapshot (the same as
+        ``wait_until_ready``'s default): a queued sandbox has no scheduling
+        timeout of its own. It raises ``SandboxTimeoutError`` if the sandbox
+        is still starting then, and ``SandboxFailedError`` if it isn't ready
+        (startup failed, or it has stopped). Neither chooses a channel, so a
+        later call chooses again. Once ready, the channel is:
+
+        - gRPC, through Thunder's gateways, for a sandbox the API reports
+          reachable through them: every sandbox created with SDK 1.0 or later.
+        - Of sandboxes from before SDK 1.0: SSH as root in its environment for
+          a timing-sensitive one (SSH), SSH and ``docker exec`` into the
+          container for one with an image (SSH-Docker), and SSH on the VM
+          itself for one without (SSH-Host).
         """
-        if (
-            self._channel is None
-            and self._channel_kind is None
-            and self._info.timing_sensitive
-            and self._info.status is SandboxStatus.CREATED
-        ):
-            # A sandbox restored from a snapshot gets the restore's budget too.
-            timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS + self._restore_budget_sec
-            if not await self._wait_for_startup(time.monotonic() + timeout_sec):
-                raise SandboxTimeoutError(
-                    f"sandbox {self.id} did not become ready within {timeout_sec:g} "
-                    "seconds; to wait longer, call wait_until_ready with a longer "
-                    "timeout_sec (or None) first"
-                )
-            if self._info.status is not SandboxStatus.READY:
-                raise SandboxFailedError(
-                    f"sandbox {self.id} did not become ready (status: {self._info.status.value})"
-                    + (f": {self._info.failure}" if self._info.failure else "")
-                )
         if self._channel is None:
             if self._channel_kind is None:
+                if self._info.status is SandboxStatus.CREATED:
+                    # A sandbox restored from a snapshot gets the restore's
+                    # budget too.
+                    timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS + self._restore_budget_sec
+                    if not await self._wait_for_startup(time.monotonic() + timeout_sec):
+                        raise SandboxTimeoutError(
+                            f"sandbox {self.id} did not become ready within {timeout_sec:g} "
+                            "seconds; to wait longer, call wait_until_ready with a longer "
+                            "timeout_sec (or None) first"
+                        )
+                self._raise_unless_ready()
                 self._channel_kind = _channel_type(self._info)
             # A callable, so the channel sees the info a refresh replaces.
             self._channel = self._channel_kind(self._client, lambda: self._info)
         return self._channel
 
+    def _raise_unless_ready(self) -> None:
+        """``SandboxFailedError``, with the sandbox's failure, unless the
+        sandbox is ready: after a startup wait, or before choosing a
+        channel."""
+        if self.status != SandboxStatus.READY:
+            raise SandboxFailedError(
+                f"sandbox {self.id} is not ready (status: {self.status.value})"
+                + (f": {self._info.failure}" if self._info.failure else "")
+            )
+
     async def _close_connection(self) -> None:
         # Dropped once closed, so a later call (on a stopped sandbox, or after
         # a stop that failed) gets a new channel and its answer, not a closed
-        # connection's. The new one is of the same kind: the choice depends
-        # only on what never changes.
+        # connection's. The new one is of the same kind, kept in
+        # _channel_kind: a sandbox that is no longer ready can't be chosen
+        # for again.
         channel, self._channel = self._channel, None
         if channel is not None:
             await channel.close()
@@ -1186,8 +1185,8 @@ class Sandbox:
             self._info = replace(
                 self._info,
                 network_policy=accepted,
-                network_policy_generation=None,
-                desired_network_policy_generation=None,
+                _network_policy_generation=None,
+                _desired_network_policy_generation=None,
             )
         else:
             await self._wait_for_network_policy(accepted, generation)
@@ -1221,8 +1220,8 @@ class Sandbox:
                     f"(status: {self.status.value}): "
                     f"{self._info.failure or 'sandbox is no longer running'}"
                 )
-            desired = self._info.desired_network_policy_generation
-            enforced = self._info.network_policy_generation
+            desired = self._info._desired_network_policy_generation
+            enforced = self._info._network_policy_generation
             if any(value is not None and value > generation for value in (desired, enforced)):
                 raise ConflictError(
                     f"network policy generation {generation} was superseded",
@@ -1248,8 +1247,7 @@ WAIT_WINDOW_MAX_SECONDS = 30.0
 # the client gives up on it, covering transit and a server that has stalled.
 WAIT_REPLY_GRACE_SECONDS = 15.0
 # How long create retries a start the API answers while the image it needs is
-# still being prepared (a config read, a rebuild in the current format, the
-# shared default VM image): as long as an image build may take.
+# still being prepared: as long as an image build may take.
 START_PREPARING_TIMEOUT_SEC = 7200.0
 _START_PREPARING_CODES = frozenset({
     "sandbox_image_preparing",
@@ -1584,13 +1582,12 @@ _ChannelType = Callable[[Client, Callable[[], SandboxInfo]], ExecutionChannel]
 
 
 def _channel_type(info: SandboxInfo) -> _ChannelType:
-    """The channel ``_get_channel`` uses for a sandbox described by ``info``."""
-    if info.timing_sensitive:
-        # A gVisor sandbox from SDK 1.0.0 also serves the gateway, which the
-        # API reports, once it is ready, as gateway_enabled.
-        return _grpc_channel() if info.gateway_enabled else SSHChannel
-    if info.vm or info.gateway_enabled:
+    """The channel ``_get_channel`` uses for a ready sandbox described by
+    ``info``."""
+    if info._gateway_enabled:
         return _grpc_channel()
+    if info.timing_sensitive:
+        return SSHChannel
     if info.image_id:
         return SSHDockerChannel
     return SSHHostChannel
@@ -1604,9 +1601,8 @@ def _grpc_channel() -> _ChannelType:
 
 
 def _restore_budget_sec(storage_gib: int) -> float:
-    """How much longer a sandbox restored from a snapshot may take to start:
-    the API's own restore budget, five minutes plus six seconds per GiB, and
-    five more for the restore itself."""
+    """How much longer the SDK waits for a sandbox restored from a snapshot to
+    start: ten minutes plus six seconds per GiB of storage."""
     return 600.0 + 6.0 * max(storage_gib, 0)
 
 
@@ -1625,7 +1621,7 @@ async def _list_infos(
     """Every sandbox of one workspace with ``status``, page by page."""
     wanted = status.value if isinstance(status, SandboxStatus) else str(status)
     workspace_id = await client._resolve_workspace(workspace)
-    scope = {} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id}
+    scope = workspace_scope(workspace_id)
     page_token = ""
     while True:
         response = await client._request(
@@ -1704,10 +1700,10 @@ def _info_from_response(response: dict[str, Any]) -> SandboxInfo:
             gpu_count=int(str(spec.get("gpu_count", 0))),
         ),
         network_policy=_network_policy_from_response(response.get("network_policy")),
-        network_policy_generation=_network_policy_generation(
+        _network_policy_generation=_network_policy_generation(
             response.get("network_policy_generation")
         ),
-        desired_network_policy_generation=_network_policy_generation(
+        _desired_network_policy_generation=_network_policy_generation(
             response.get("desired_network_policy_generation")
         ),
         queued=response.get("queued") is True,
@@ -1719,13 +1715,12 @@ def _info_from_response(response: dict[str, Any]) -> SandboxInfo:
         image_id=str(response["image_id"]) if response.get("image_id") else None,
         stopped_at=_datetime(response.get("stopped_at"), optional=True),
         ready_at=_datetime(response.get("ready_at"), optional=True),
-        vm=response.get("vm") is True,
         timing_sensitive=response.get("timing_sensitive") is True,
         entrypoint=_string_tuple(response.get("entrypoint")),
         cmd=_string_tuple(response.get("cmd")),
         workdir=str(response["workdir"]) if response.get("workdir") else None,
         restart=_restart_policy(response.get("restart")),
-        gateway_enabled=response.get("gatewayEnabled") is True,
+        _gateway_enabled=response.get("gatewayEnabled") is True,
         _ssh=_ssh_from_response(sandbox_id, response.get("ssh")),
     )
 

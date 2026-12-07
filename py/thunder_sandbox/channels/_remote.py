@@ -66,8 +66,8 @@ def _remember_host_key(sandbox_id: str, key: object) -> None:
 
 
 # Archives one download source to stdout. $1 is the source, $2 is 1 for a
-# contents-only download, and $3 prefixes tar: the
-# container's BusyBox, or empty for the guest's own. tar -h follows every
+# contents-only download, and $3 prefixes tar: the container's BusyBox, or
+# empty for the sandbox's own tar. tar -h follows every
 # symlink where it is archived, as SCP did, so the archive holds only files and
 # directories: a link never reaches the caller's machine, where its target
 # would name the caller's own files. A dangling link or a loop fails the
@@ -102,13 +102,9 @@ _DOWNLOAD_STDERR_LIMIT = 4096
 def _download_archive_command(source: str, *, contents_only: bool, container: bool) -> str:
     flags = ("1" if contents_only else "0",)
     if container:
-        # docker cp reads a relative container path from /, not the image's
-        # WORKDIR, and uploads still go through docker cp: keep them agreeing.
-        if not source.startswith("/"):
-            source = "/" + source
-        # As root in the container, as docker cp was: a verifier's root-only
-        # output must still download. BusyBox is bind-mounted into every
-        # image, so the image needs no tar of its own.
+        # As root in the container, as docker cp was, so root-only files
+        # still download. With the container's BusyBox, so the image needs no
+        # tar of its own.
         args: tuple[str, ...] = (
             "sudo",
             "--non-interactive",
@@ -465,9 +461,10 @@ def _remote_command(
     return " ".join(parts)
 
 
-# Enters a VM sandbox's image working directory, or / when the sandbox names
-# none (an empty name included) or the directory no longer exists.
-_VM_IMAGE_WORKDIR = (
+# Enters the sandbox's working directory (create's workdir, else the image's
+# WORKDIR), or / when it has none (an empty name included) or the directory no
+# longer exists.
+_IMAGE_WORKDIR = (
     '__thunder_workdir=$(cat /run/thunder_seed/vmroot/workdir 2>/dev/null); '
     'cd -- "${__thunder_workdir:-/}" 2>/dev/null || cd /; '
 )

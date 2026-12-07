@@ -137,13 +137,12 @@ class StreamWriter(Generic[T]):
     A send that fails stops sending, and keeps the data it was sending, and
     everything after it, buffered. The next ``drain`` raises the error; the
     ``drain`` after it, or a ``write``, sends again. Whether that helps
-    depends on the kind of sandbox:
+    depends on when the sandbox was created:
 
-    - On a VM-root sandbox, the process outlives the connection: sending
-      again resends from the first byte the process hasn't accepted, and
-      the sandbox drops bytes it already has.
-    - On a timing-sensitive sandbox, or one from before SDK 1.0, a failed
-      send means the connection carrying stdin broke: the process attached
+    - On a sandbox created with SDK 1.0 or later, the process outlives the
+      connection: sending again resends from the first byte the process
+      hasn't accepted, and the sandbox drops bytes it already has.
+    - On one from before SDK 1.0, a failed send means the connection carrying stdin broke: the process attached
       to it is gone, part of the data may already have reached it, and
       sending fails again.
     """
@@ -402,11 +401,11 @@ class Process(_ProcessBase[T]):
         otherwise kept; any other's is removed once it has been read (see
         ``exec``'s ``retain`` for when).
 
-        What else goes depends on the kind of sandbox. A VM-root sandbox
-        keeps the process's record, so ``Sandbox.get_process`` still finds
-        it, with no output, for 7 days. On a timing-sensitive sandbox, or one
-        from before SDK 1.0, the record goes too, and ``get_process`` raises
-        ``NotFoundError``.
+        What else goes depends on when the sandbox was created. One created
+        with SDK 1.0 or later keeps the process's record, so
+        ``Sandbox.get_process`` still finds it, with no output, for 7 days
+        after it ended. On one from before SDK 1.0, the record goes too, and
+        ``get_process`` raises ``NotFoundError``.
 
         A PTY process raises ``io.UnsupportedOperation``: its output isn't
         kept, so there's nothing to remove.
@@ -422,8 +421,11 @@ class ImageCommand(_ProcessBase[T]):
     Under ``RestartPolicy.NO`` it runs at most once and behaves like a
     ``Process``. Under ``ALWAYS`` it is ``RUNNING``, or ``STARTING`` while
     waiting to run again, and ``returncode`` and ``exit_reason`` describe the
-    last exit; it is ``ENDED`` only once the sandbox stops. ``TO_EXIT`` is
-    like ``ALWAYS`` until a run exits on its own, which ends it. Runs aren't
+    last exit. It never becomes ``ENDED``, so ``wait()`` and reading a stream
+    to its end don't return while the sandbox runs: use ``poll()``, and read
+    with ``readline()``, ``read(n)`` or by iterating. ``TO_EXIT`` is like
+    ``ALWAYS`` until a run exits on its own or fails to start, which ends
+    it. Runs aren't
     told apart: ``stdout`` and ``stderr`` are one stream each across every
     run, as ``docker logs`` shows them, kept for the sandbox's life. The
     sandbox keeps the first 1 GiB of each stream and drops anything written

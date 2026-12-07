@@ -9,11 +9,7 @@ from datetime import datetime, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING
 
-from ._common.exceptions import (
-    InvalidRequestError,
-    SandboxTimeoutError,
-    UnsupportedFeatureError,
-)
+from ._common.exceptions import InvalidRequestError, SandboxTimeoutError
 from ._common.types import NetworkPolicy, SSHCredential
 from ._sync import bridge, on_bridge
 from .channels.channel import TunnelHandle
@@ -22,11 +18,6 @@ from .process import StreamReader
 
 if TYPE_CHECKING:
     from .sandbox import Sandbox
-
-
-# The account ssh logs in as on a sandbox that boots its image as the whole
-# VM, when the API doesn't say.
-VM_ROOT_SSH_USER = "root"
 
 
 class Network:
@@ -120,8 +111,8 @@ class Network:
         every byte arrives once and in order. After that, or if the sandbox
         restarts, the next read or write raises ``ConnectionError``.
 
-        Only sandboxes that boot their image as the whole VM can be
-        connected to; others raise ``UnsupportedFeatureError``. A port
+        Sandboxes created before SDK 1.0 can't be connected to; they raise
+        ``UnsupportedFeatureError``. A port
         nothing listens on raises ``ConnectionError`` after about 10
         seconds, and a sandbox with 256 tunnels open ``CapacityError``.
         Close the tunnel when done, or use it as a context manager."""
@@ -131,10 +122,7 @@ class Network:
     async def ssh_credential_async(self) -> SSHCredential:
         """Awaitable form of ``ssh_credential``."""
         channel = await self._sandbox._get_channel()
-        if channel.name != "grpc":
-            raise UnsupportedFeatureError(
-                "only sandboxes that boot their image as the whole VM can be reached with ssh"
-            )
+        user = channel.ssh_user()
         info = self._sandbox.info
         client = self._sandbox._client
         identity, certificate, expires_at = await client._credentials_for(
@@ -143,7 +131,7 @@ class Network:
         return SSHCredential(
             identity_file=identity,
             certificate_file=certificate,
-            user=info._ssh.user if info._ssh is not None else VM_ROOT_SSH_USER,
+            user=user,
             expires_at=datetime.fromtimestamp(expires_at, timezone.utc),
         )
 
@@ -171,9 +159,9 @@ class Network:
         with ``TNR_API_TOKEN`` if set, else the credentials ``tnr login``
         saved (under ``TNR_HOME``, if set).
 
-        Only sandboxes that boot their image as the whole VM can be reached
-        this way; others raise ``UnsupportedFeatureError``. ``OSError`` if the
-        files can't be written.
+        Sandboxes created before SDK 1.0 can't be reached this way; they
+        raise ``UnsupportedFeatureError``. ``OSError`` if the files can't be
+        written.
         """
         return bridge().run(self.ssh_credential_async())
 

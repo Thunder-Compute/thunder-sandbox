@@ -408,30 +408,22 @@ class ReadCommandStatusTest(unittest.IsolatedAsyncioTestCase):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
         self.state = self.root / "command"
-        self.spec = self.root / "command.json"
 
-    async def read(self, spec: Path | None) -> ExecStatus:
+    async def read(self) -> ExecStatus:
         status, _ = await _image_command.read_command_status(
-            _ShellChannel(), str(self.state), None if spec is None else str(spec)  # type: ignore[arg-type]
+            _ShellChannel(), str(self.state)  # type: ignore[arg-type]
         )
         return status
 
-    async def test_no_state_directory_and_no_spec_is_no_command(self) -> None:
-        for spec in (None, self.spec):
-            with self.subTest(spec=spec), self.assertRaises(NotFoundError):
-                await self.read(spec)
+    async def test_no_state_directory_is_no_command(self) -> None:
+        with self.assertRaises(NotFoundError):
+            await self.read()
 
-    async def test_the_spec_alone_reads_as_starting(self) -> None:
-        # The supervisor hasn't created its state directory yet.
-        self.spec.write_text("{}")
-        self.assertIs((await self.read(self.spec)).state, ExecState.STARTING)
-
-    async def test_the_state_directory_wins_over_the_spec(self) -> None:
-        self.spec.write_text("{}")
+    async def test_the_state_directory_gives_the_status(self) -> None:
         self.state.mkdir()
-        self.assertIs((await self.read(self.spec)).state, ExecState.STARTING)  # no status.json yet
+        self.assertIs((await self.read()).state, ExecState.STARTING)  # no status.json yet
         (self.state / "status.json").write_text(json.dumps({"state": "running"}))
-        self.assertIs((await self.read(self.spec)).state, ExecState.RUNNING)
+        self.assertIs((await self.read()).state, ExecState.RUNNING)
 
 
 if __name__ == "__main__":

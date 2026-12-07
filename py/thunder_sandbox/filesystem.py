@@ -1,12 +1,6 @@
 """``sandbox.filesystem``: moving files to and from a sandbox.
 
-Transfers follow the rules in ``channels.spec`` (modelled on ``docker cp``).
-
-Sandbox paths may be relative, resolved here before a request is built, as
-through 0.9.0: on VM and container sandboxes from ``/``, as ``docker cp``
-does (not from the image's WORKDIR); on image-less sandboxes from the
-default user's home (``SSHHostChannel.absolute``). Nothing is expanded: ``~/x`` is
-``/~/x``. Local paths are relative to the process's working directory.
+Transfers follow ``docker cp``; see ``Filesystem`` for how paths resolve.
 """
 
 from __future__ import annotations
@@ -17,12 +11,11 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from ._common.exceptions import ConnectionError, InvalidRequestError
-from ._common.types import MAIN_WORKSPACE_ID
+from ._common.types import workspace_scope
 from ._sync import bridge, on_bridge
 from .channels import ExecutionChannel
 from .channels._transfer import parse_transfer_path
 from .channels.spec import DownloadRequest, TransferOptions, UploadRequest
-from .channels.ssh_host_channel import SSHHostChannel
 
 if TYPE_CHECKING:
     from .sandbox import Sandbox
@@ -40,27 +33,22 @@ def _upload_source(local_path: str | os.PathLike[str]) -> tuple[Path, bool]:
 
 
 async def _absolute(channel: ExecutionChannel, path: str, what: str) -> str:
-    """A sandbox path made absolute as through 0.9.0: from ``/`` on VM and
-    container sandboxes, as ``docker cp`` does, and from the SSH user's home
-    on image-less ones. Nothing is expanded."""
+    """A sandbox path made absolute by the channel. Nothing is expanded."""
     if not isinstance(path, str) or not path:
         # "" would otherwise resolve to the sandbox's / (or home).
         raise InvalidRequestError(f"{what} must be a non-empty path in the sandbox")
-    if path.startswith("/"):
-        return path
-    if isinstance(channel, SSHHostChannel):
-        return await channel.absolute(path)
-    return "/" + path
+    return await channel.absolute(path)
 
 
 class Filesystem:
     """A sandbox's files, as ``sandbox.filesystem``: copies in and out,
     following ``docker cp``.
 
-    A relative sandbox path starts from ``/`` on sandboxes with an image (not
-    from the image's WORKDIR, as ``exec`` does), and from the default user's
-    home on image-less ones. Nothing is expanded: ``~/x`` means ``/~/x``. Local
-    paths are relative to this process's working directory.
+    A relative sandbox path starts from ``/``, as ``exec``'s ``workdir``
+    does (not from the sandbox's working directory, where ``exec`` starts by
+    default). On a sandbox created without an image before SDK 1.0, it starts
+    from the default user's home instead. Nothing is expanded: ``~/x`` means
+    ``/~/x``. Local paths are relative to this process's working directory.
     """
 
     def __init__(self, sandbox: Sandbox) -> None:
@@ -181,7 +169,7 @@ class Filesystem:
             "POST",
             f"/sandboxes/{quote(sandbox.id, safe='')}/snapshot",
             body={"name": name} if name is not None else {},
-            query={} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id},
+            query=workspace_scope(workspace_id),
         )
         snapshot_id = response.get("id")
         if not isinstance(snapshot_id, str) or not snapshot_id:
@@ -204,9 +192,8 @@ class Filesystem:
         ``Sandbox.create(image=Image.from_snapshot(snapshot_id))``; follow
         it with ``Snapshot.from_id(snapshot_id)``.
 
-        Only sandboxes started from an image can be snapshotted, and only
-        once ready; one snapshot of a sandbox is taken at a time. The API
-        refuses a sandbox it can't snapshot. ``name`` labels it, at most 128 characters; default,
-        the sandbox's ID and the time.
+        Only a ready sandbox can be snapshotted, one snapshot at a time; the
+        API refuses a sandbox it can't snapshot. ``name`` labels it, at most
+        128 characters; default, the sandbox's ID and the time.
         """
         return bridge().run(self.snapshot_async(name))

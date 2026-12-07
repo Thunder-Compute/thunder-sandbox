@@ -57,7 +57,6 @@ def info(**changes: object) -> SandboxInfo:
         network_policy=NetworkPolicy("open"),
         created_at=datetime.now(timezone.utc),
         _ssh=_SSHEndpoint("sandbox.example", 22, "root"),
-        vm=True,
         image_id="image",
     )
     fields.update(changes)
@@ -179,8 +178,8 @@ class KillRequestTest(unittest.TestCase):
             with self.subTest(shell=shell):
                 group = subprocess.Popen(["sleep", "30"], start_new_session=True)
                 self.addCleanup(group.kill)
-                alive = _jobs._host_process_group("TERM").is_alive
-                send = _jobs._host_process_group("TERM").send_signal
+                alive = _jobs._direct_process_group("TERM").is_alive
+                send = _jobs._direct_process_group("TERM").send_signal
                 env = {"expected_pid": str(group.pid), "PATH": os.environ["PATH"]}
                 run = lambda script: subprocess.run(  # noqa: E731
                     [shell, "-c", script], env=env,
@@ -813,9 +812,11 @@ class HomeTest(unittest.IsolatedAsyncioTestCase):
         host._run = mock.AsyncMock(return_value=mock.Mock(stdout=""))  # type: ignore[method-assign]
         self.assertEqual(await host.home(), "/")
 
-    def test_only_the_host_channel_has_it(self) -> None:
+    async def test_other_channels_resolve_from_the_root(self) -> None:
         self.assertFalse(hasattr(SSHChannel(mock.Mock(), info), "home"))
-        self.assertFalse(hasattr(SSHDockerChannel(mock.Mock(), info), "absolute"))
+        for channel in (SSHChannel(mock.Mock(), info), SSHDockerChannel(mock.Mock(), info)):
+            self.assertEqual(await channel.absolute("work/out"), "/work/out")
+            self.assertEqual(await channel.absolute("/etc/hosts"), "/etc/hosts")
 
 
 class SharedConnectionTest(unittest.IsolatedAsyncioTestCase):

@@ -38,7 +38,7 @@ service GuestDaemon {
   rpc Terminate(TerminateRequest) returns (ExecStatus);
   // Changes a PTY process's terminal size.
   rpc Resize(ResizeRequest) returns (ResizeResponse);
-  // Removes an ended process's state and captured output.
+  // Removes an ended process's captured output.
   rpc Cleanup(CleanupRequest) returns (CleanupResponse);
   // A captured stream's output from the requested offset.
   rpc Output(OutputRequest) returns (stream OutputChunk);
@@ -113,16 +113,17 @@ message ProbeResponse {
 // stdin is /dev/null unless `stdin` is set. With a PTY, stdin is the
 // terminal and all output arrives on stdout.
 //
-// Captured stdout and stderr are capped at 1 GiB; the client sets no limit
-// of its own. Stdin is never captured or kept, so it can carry
-// secrets.
+// Captured stdout and stderr have no size limit beyond the sandbox's disk.
+// Stdin is never captured or kept, so it can carry secrets.
 //
 // The server sets no limit on concurrent processes, PTY or not, beyond the
 // sandbox's own resources.
 //
 // exec_id makes this idempotent: a repeat with the same exec_id refers to
 // the process already started, and a different request under that exec_id
-// is refused. The image command's exec_id (below) is refused.
+// is refused. The process's record is kept for 7 days after it ended
+// (CleanupRequest removes only its output); after that the exec_id is free
+// again. The image command's exec_id (below) is refused.
 message ExecRequest {
   string sandbox_id = 1;
   string exec_id = 2;
@@ -151,10 +152,11 @@ message ExecRequest {
   // Keep the stream to be read; otherwise it is discarded. Default true.
   optional bool capture_stdout = 12;
   optional bool capture_stderr = 13;
-  // Keep the process's state and captured output after it has ended and its
-  // streams have been read, until CleanupRequest. Default false: they are
-  // removed after the process has ended and every captured stream has been
-  // read to the end (how long after is not yet fixed). Without a PTY only.
+  // Keep the process's captured output after it has ended and its streams
+  // have been read, until CleanupRequest. Default false: it is removed 4
+  // minutes after the process has ended and every captured stream has been
+  // read to the end, or an hour after it ended if they never are. Without a
+  // PTY only.
   bool retain = 14;
   // Once the process has run this long, it is terminated as by a
   // TerminateRequest and ends TIMED_OUT. Enforced in the sandbox. Default: no
@@ -191,9 +193,10 @@ message ExecRequest {
 // Under the sandbox's restart policy it can run more than once. Runs aren't
 // told apart: stdout and stderr are one stream each across every run, at
 // offsets that only grow, and ExecStatus gives the state and the last exit
-// (see ExecStatus). Its state and output are kept for the sandbox's life,
-// within the 1 GiB cap on captured output. Its state is separate from the
-// sandbox's status: the sandbox stays up whatever the command does.
+// (see ExecStatus). Its state and output are kept for the sandbox's life;
+// of each stream, the first 1 GiB is kept and the rest dropped. Its state is
+// separate from the sandbox's status: the sandbox stays up whatever the
+// command does.
 
 enum Stream {
   STREAM_UNSPECIFIED = 0;
@@ -253,7 +256,7 @@ message ResizeRequest {
 message ResizeResponse {}
 
 // Answered with ExecStatus. Under RestartPolicy ALWAYS, the image command
-// is ENDED only once the sandbox stops.
+// is never ENDED: after each exit it is STARTING until it runs again.
 message StatusRequest {
   string sandbox_id = 1;
   string exec_id = 2;
@@ -270,9 +273,10 @@ message TerminateRequest {
   optional double grace_period_sec = 3;
 }
 
-// Removes an ENDED process's state and captured output; refused while it
-// hasn't ended. Answered once they are gone; cleaning up a cleaned-up
-// process is a no-op. Without a PTY only.
+// Removes an ENDED process's captured output; refused while it hasn't
+// ended. Status still answers for it, as for any ended process. Answered
+// once the output is gone; cleaning up a cleaned-up process is a no-op.
+// Without a PTY only.
 message CleanupRequest {
   string sandbox_id = 1;
   string exec_id = 2;
@@ -290,7 +294,7 @@ message ExecStatus {
   enum State {
     STATE_UNSPECIFIED = 0;
     // Not running yet; for the image command, also while it waits to run
-    // again under RestartPolicy ALWAYS.
+    // again under RestartPolicy ALWAYS or TO_EXIT.
     STATE_STARTING = 1;
     STATE_RUNNING = 2;
     // It won't run again.

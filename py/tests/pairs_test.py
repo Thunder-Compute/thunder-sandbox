@@ -138,6 +138,7 @@ class WiringTest(unittest.TestCase):
                 name: mock.AsyncMock(side_effect=Reached)
                 for name in ("exec", "attach", "upload", "download")
             },
+            absolute=mock.AsyncMock(side_effect=lambda path: path),
         )
         sandbox._get_channel = mock.AsyncMock(return_value=channel)  # type: ignore[method-assign]
         process: thunder.Process[str] = thunder.Process(reaching_handle(), text=True)

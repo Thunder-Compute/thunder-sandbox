@@ -24,7 +24,10 @@ Three things make a call:
   A sandbox that has ended, or doesn't exist, fails a call at once.
 - **Retries.** A transport failure (``UNAVAILABLE``, ``DEADLINE_EXCEEDED``,
   ``RESOURCE_EXHAUSTED``) is retried with backoff until ``RETRY_GRACE_SEC``
-  has passed without progress. Streams resume at their offset; an upload asks
+  has passed without progress, and so is Thunder's API being unreachable or
+  unavailable, or the sandbox briefly not ready, while a call gets its access
+  token or a gateway. A token due for renewal is used until it expires if a
+  new one can't be had yet. Streams resume at their offset; an upload asks
   the sandbox how much it has.
 
 A tunnel (``open_tunnel``, behind ``sandbox.network.connect``) is one TCP
@@ -34,9 +37,9 @@ sandbox hasn't acknowledged and resends it on the next call, and a broken
 call is attached again, under the tunnel's ID, for up to
 ``TUNNEL_RESUME_GRACE_SEC``.
 
-``Sandbox`` uses it, and only it, for every sandbox that boots its image as
-the whole VM (VM-root: the API reports ``vm`` without ``timing_sensitive``),
-from before it is ready.
+``Sandbox`` uses it, once a sandbox is ready, for every sandbox created with
+SDK 1.0 or later. Sandboxes from before SDK 1.0 use the deprecated SSH
+channels.
 """
 
 from __future__ import annotations
@@ -58,6 +61,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar
+from urllib.parse import quote
 
 import grpc
 import grpc.aio
@@ -69,6 +73,7 @@ from .._common.exceptions import (
     ConnectionError,
     InvalidRequestError,
     NotFoundError,
+    RateLimitError,
     SandboxFailedError,
     SandboxTimeoutError,
     ServiceUnavailableError,
@@ -85,6 +90,7 @@ from .._common.types import (
     NetworkMetrics,
     SandboxInfo,
     SandboxMetrics,
+    SandboxStatus,
 )
 from .._sync import AsyncBridge, bridge
 from ._jobs import new_job_id
@@ -123,6 +129,9 @@ TOKEN_REFRESH_MARGIN_SEC = 60.0
 RETRY_GRACE_SEC = 30.0
 # The API's error code for listing gateways when none is ready (a 503).
 GATEWAYS_UNAVAILABLE = "sandbox_gateway_unavailable"
+# How the API refuses a gateway token for a sandbox that isn't ready: one
+# briefly unreachable, or one that has stopped.
+SANDBOX_NOT_READY = "sandbox_not_ready"
 _RETRY_INITIAL_DELAY_SEC = 0.2
 _RETRY_MAX_DELAY_SEC = 5.0
 # How long one Probe may take before its gateway counts as unreachable.
@@ -203,6 +212,42 @@ class _GatewayUnavailable(Exception):
     failure."""
 
 
+async def _api_request(
+    client: Client,
+    info: Callable[[], SandboxInfo],
+    method: str,
+    path: str,
+    body: dict[str, object] | None = None,
+) -> dict[str, Any]:
+    """A request to Thunder's API that a call needs before it reaches the
+    sandbox (a gateway token, the gateway list). What may pass is raised as
+    ``_GatewayUnavailable``, so the call retries it within its grace period
+    rather than failing at once: the API unreachable or unavailable, its rate
+    limit, and the sandbox not ready. A sandbox that has stopped raises
+    ``SandboxFailedError`` instead."""
+    try:
+        return await client._request(method, path, body)
+    except (ConnectionError, ServiceUnavailableError, RateLimitError) as exc:
+        raise _GatewayUnavailable(f"Thunder is unavailable: {exc}") from exc
+    except ConflictError as exc:
+        if exc.code != SANDBOX_NOT_READY:
+            raise
+        sandbox_id = info().id
+        if await _stopped(client, sandbox_id):
+            raise SandboxFailedError(f"sandbox {sandbox_id} is no longer running") from exc
+        raise _GatewayUnavailable(f"sandbox {sandbox_id} is not ready: {exc}") from exc
+
+
+async def _stopped(client: Client, sandbox_id: str) -> bool:
+    """Whether the API reports the sandbox stopped; False if it can't be
+    asked right now, so the call retries."""
+    try:
+        response = await client._request("GET", f"/sandboxes/{quote(sandbox_id, safe='')}")
+    except (ConnectionError, ServiceUnavailableError, RateLimitError):
+        return False
+    return SandboxStatus(str(response.get("status", "unknown"))).terminal
+
+
 def _error(exc: grpc.aio.AioRpcError, what: str) -> ThunderError:
     """The SDK's exception for a call the server refused; ``code`` is the
     gRPC status's name, such as ``FAILED_PRECONDITION``."""
@@ -251,13 +296,22 @@ class _TokenSource:
         self._client = client
         self._info = info
         self._token: str | None = None
-        self._renew_at = 0.0  # time.monotonic()
+        # On time.monotonic(): when to fetch the next, and when it expires.
+        self._renew_at = 0.0
+        self._expires_at = 0.0
         self._lock = asyncio.Lock()
 
     async def get(self, *, renew: bool = False) -> str:
+        """The token; ``renew`` fetches a new one, as after a refusal. A
+        scheduled renewal that can't be made yet keeps the current token while
+        it is still valid, and the next call tries again."""
         async with self._lock:
             if self._token is None or renew or time.monotonic() >= self._renew_at:
-                await self._fetch()
+                try:
+                    await self._fetch()
+                except _GatewayUnavailable:
+                    if renew or self._token is None or time.monotonic() >= self._expires_at:
+                        raise
             assert self._token is not None
             return self._token
 
@@ -266,7 +320,7 @@ class _TokenSource:
         body: dict[str, object] = {"sandboxId": info.id}
         if info.workspace_id != MAIN_WORKSPACE_ID:
             body["workspaceId"] = info.workspace_id
-        response = await self._client._request("POST", "/sandbox-gateway/token", body)
+        response = await _api_request(self._client, self._info, "POST", "/sandbox-gateway/token", body)
         token = response.get("token")
         if not isinstance(token, str) or not token:
             raise SandboxFailedError("Thunder did not return a gateway token")
@@ -276,7 +330,8 @@ class _TokenSource:
         if lifetime <= 2 * TOKEN_REFRESH_MARGIN_SEC:
             lifetime = _SKEWED_TOKEN_LIFETIME_SEC
         self._token = token
-        self._renew_at = time.monotonic() + lifetime - TOKEN_REFRESH_MARGIN_SEC
+        self._expires_at = time.monotonic() + lifetime
+        self._renew_at = self._expires_at - TOKEN_REFRESH_MARGIN_SEC
 
 
 # ============================================================ gateways
@@ -396,7 +451,7 @@ class GRPCChannel(ExecutionChannel):
     defines it."""
 
     name = "grpc"
-    kind = "a VM-root sandbox"
+    kind = "a sandbox"
     exec_support: ClassVar = {
         field: SUPPORTED
         for field in (
@@ -470,14 +525,9 @@ class GRPCChannel(ExecutionChannel):
             await self._release(connection)
 
     async def _select(self) -> _Connection:
-        try:
-            response = await self._client._request("GET", "/sandbox-gateway/gateways")
-        except ServiceUnavailableError as exc:
-            # How the API says it has no gateway ready: retried like any
-            # gateway outage, rather than failing once _request gives up.
-            if exc.code == GATEWAYS_UNAVAILABLE:
-                raise _GatewayUnavailable(f"Thunder has no gateway ready: {exc}") from exc
-            raise
+        # The API reports no gateway ready (GATEWAYS_UNAVAILABLE) as
+        # unavailable, which is retried like any gateway outage.
+        response = await _api_request(self._client, self._info, "GET", "/sandbox-gateway/gateways")
         addresses = tuple(
             str(item["address"])
             for item in response.get("gateways") or []
@@ -500,8 +550,7 @@ class GRPCChannel(ExecutionChannel):
         probes = [result for result in results if isinstance(result, _Probe)]
         refusals = [result for result in results if isinstance(result, BaseException)]
         # A gateway that refused, while another serves the sandbox, is left
-        # out: only a refusal from every gateway
-        # that answered is the answer.
+        # out: a refusal is the answer only when no gateway serves it.
         chosen = _choose(probes)
         for connection in connections:
             if chosen is None or connection is not chosen.connection:
@@ -540,8 +589,9 @@ class GRPCChannel(ExecutionChannel):
         """One gateway's Probe for this sandbox, or None if it can't be reached
         in time. A refusal every gateway would give (``_PROBE_REFUSALS``) is
         raised as it came: the caller's retry renews a refused token, and
-        fails at once for a sandbox that is gone or has ended. The connection is left open: other calls may be using it,
-        and the caller decides what becomes of it.
+        fails at once for a sandbox that is gone or has ended. The connection
+        is left open: other calls may be using it, and the caller decides what
+        becomes of it.
 
         The clock starts once the channel is connected, so the round trip
         leaves out the TCP and TLS handshakes."""
@@ -575,7 +625,7 @@ class GRPCChannel(ExecutionChannel):
                 return
             try:
                 probe = await self._probe(connection, await self._metadata())
-            except (grpc.aio.AioRpcError, ThunderError):
+            except (grpc.aio.AioRpcError, ThunderError, _GatewayUnavailable):
                 # Choosing again reports the cause.
                 probe = None
             if probe is None or not probe.serving:
@@ -804,6 +854,12 @@ class GRPCChannel(ExecutionChannel):
 
     # ------------------------------------------------------------ tunnels
 
+    def ssh_user(self) -> str:
+        # The API names the login once the sandbox is ready; before then, the
+        # default: every sandbox on this channel lets root log in.
+        ssh = self._info()._ssh
+        return ssh.user if ssh is not None else "root"
+
     async def open_tunnel(self, port: int) -> TunnelHandle:
         tunnel = _GRPCTunnel(self, port)
         self._tunnels.add(tunnel)
@@ -828,9 +884,10 @@ class GRPCChannel(ExecutionChannel):
 
 class _Retry:
     """Retry policy for one call: transport failures are retried with backoff
-    until ``grace_sec`` (``RETRY_GRACE_SEC``) passes without progress, recovering the gateway
-    each time; ``UNAUTHENTICATED`` renews the token once. ``resumable`` codes
-    are retried too (an upload's OUT_OF_RANGE, a download's ABORTED)."""
+    until ``grace_sec`` (``RETRY_GRACE_SEC``) passes without progress,
+    recovering the gateway each time; ``UNAUTHENTICATED`` renews the token
+    once, and again after each progress. ``resumable`` codes are retried too
+    (an upload's OUT_OF_RANGE, a download's ABORTED)."""
 
     def __init__(
         self,
@@ -857,9 +914,14 @@ class _Retry:
             code = exc.code()
             if code is grpc.StatusCode.UNAUTHENTICATED and not self._renewed:
                 self._renewed = True
-                await self._channel._tokens.get(renew=True)
-                return
-            if code not in _RETRYABLE and code not in self._resumable:
+                try:
+                    await self._channel._tokens.get(renew=True)
+                except _GatewayUnavailable as unavailable:
+                    # No new token yet: retried as the outage it is.
+                    exc = unavailable
+                else:
+                    return
+            elif code not in _RETRYABLE and code not in self._resumable:
                 raise _error(exc, self._what) from exc
         elif not isinstance(exc, _GatewayUnavailable):
             raise exc
