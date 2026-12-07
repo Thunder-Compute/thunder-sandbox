@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest import mock
 
 from thunder_sandbox import Sandbox
+from thunder_sandbox.sandbox import CHANNEL_STARTUP_TIMEOUT_SECONDS
 from thunder_sandbox._common.exceptions import SandboxFailedError, SandboxTimeoutError
 from thunder_sandbox._common.types import (
     InternetAccess,
@@ -93,6 +95,16 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
                 await sandbox._get_channel()
         self.assertIsNone(sandbox._channel)
         self.assertIsNone(sandbox._channel_kind)
+
+    async def test_a_restored_sandbox_waits_for_its_restore_too(self) -> None:
+        sandbox = self.sandbox(status=SandboxStatus.CREATED, timing_sensitive=True, gateway_enabled=False)
+        sandbox._restore_budget_sec = 900.0
+        before = time.monotonic()
+        with mock.patch.object(sandbox, "_wait_for_startup", return_value=False) as waited:
+            with self.assertRaises(SandboxTimeoutError):
+                await sandbox._get_channel()
+        (deadline,) = waited.await_args.args
+        self.assertGreaterEqual(deadline, before + CHANNEL_STARTUP_TIMEOUT_SECONDS + 900.0)
 
     async def test_a_timing_sensitive_sandbox_that_never_became_ready_fails(self) -> None:
         # Startup ended failed or finished: raise its failure, choose nothing.

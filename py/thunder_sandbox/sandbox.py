@@ -997,7 +997,8 @@ class Sandbox:
             and self._info.timing_sensitive
             and self._info.status is SandboxStatus.CREATED
         ):
-            timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS
+            # A sandbox restored from a snapshot gets the restore's budget too.
+            timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS + self._restore_budget_sec
             if not await self._wait_for_startup(time.monotonic() + timeout_sec):
                 raise SandboxTimeoutError(
                     f"sandbox {self.id} did not become ready within {timeout_sec:g} "

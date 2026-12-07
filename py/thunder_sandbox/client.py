@@ -11,6 +11,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import aiohttp
 import asyncssh
@@ -587,14 +588,11 @@ class Client:
         try:
             if image._source == "snapshot":
                 # A snapshot is an image already: its ID reads as one, BUILDING
-                # while the snapshot is taken. It restores only onto a VM.
-                if timing_sensitive:
-                    raise InvalidRequestError(
-                        "a snapshot restores only as a VM sandbox, not a timing_sensitive one"
-                    )
+                # while the snapshot is taken. Whether it restores as the
+                # sandbox asks is the API's to decide, at create.
                 response = await self._request(
                     "GET",
-                    f"/sandbox-images/{image._snapshot_id}",
+                    f"/sandbox-images/{quote(image._snapshot_id or '', safe='')}",
                     query=scope,
                     timeout=self._request_timeout(deadline),
                 )
@@ -677,6 +675,10 @@ class Client:
                 await asyncio.to_thread(context.close)
         # The variant must be the one the sandbox boots. A container image for
         # a VM sandbox means the API took this SDK for one older than 1.0.0.
+        # A snapshot's form is the snapshot's own, not built for this create:
+        # the API refuses a restore it doesn't support.
+        if image._source == "snapshot":
+            return resolved
         if timing_sensitive and resolved.vm:
             raise ConnectionError("Thunder built a VM image for a timing-sensitive sandbox")
         if not timing_sensitive and not resolved.vm:
@@ -895,7 +897,7 @@ class Client:
             try:
                 response = await self._request(
                     "GET",
-                    f"/sandbox-images/{image_id}",
+                    f"/sandbox-images/{quote(image_id, safe='')}",
                     query=scope,
                     timeout=self._request_timeout(deadline),
                 )

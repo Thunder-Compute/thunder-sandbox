@@ -76,8 +76,8 @@ class Image:
         ``Sandbox.create`` overrides it. ``create`` first waits for the
         snapshot to be taken, as for an image build, and raises
         ``SandboxFailedError`` if it failed. The sandbox gets at least the
-        snapshot sandbox's ``storage_gib``, and is a VM sandbox in the
-        snapshot's workspace: not ``timing_sensitive``.
+        snapshot sandbox's ``storage_gib``, in the snapshot's workspace.
+        The API refuses a restore it doesn't support.
         """
         from .snapshot import Snapshot, _check_snapshot_id
 

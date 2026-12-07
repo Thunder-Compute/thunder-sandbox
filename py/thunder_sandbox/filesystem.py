@@ -204,9 +204,9 @@ class Filesystem:
         ``Sandbox.create(image=Image.from_snapshot(snapshot_id))``; follow
         it with ``Snapshot.from_id(snapshot_id)``.
 
-        Only VM sandboxes (not ``timing_sensitive``) started from an image
-        can be snapshotted, and only once ready; one snapshot of a sandbox is
-        taken at a time. ``name`` labels it, at most 128 characters; default,
+        Only sandboxes started from an image can be snapshotted, and only
+        once ready; one snapshot of a sandbox is taken at a time. The API
+        refuses a sandbox it can't snapshot. ``name`` labels it, at most 128 characters; default,
         the sandbox's ID and the time.
         """
         return bridge().run(self.snapshot_async(name))

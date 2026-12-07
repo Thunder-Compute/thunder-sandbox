@@ -243,8 +243,8 @@ for snapshot in thunder.Snapshot.list():
     print(snapshot.id, snapshot.name, snapshot.status)
 ```
 
-Only VM sandboxes started from an image can be snapshotted, not
-`timing_sensitive` ones, and a snapshot restores only as a VM sandbox.
+Only sandboxes started from an image can be snapshotted. The API refuses a
+snapshot or a restore it doesn't support.
 
 ## Network
 

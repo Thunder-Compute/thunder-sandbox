@@ -62,13 +62,22 @@ class ImageBuildTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(resolved.vm)
         self.assertEqual(self.requests, [("GET", "/sandbox-images/snap-abc", None)])
 
-    async def test_snapshot_refuses_timing_sensitive(self) -> None:
+    async def test_snapshot_id_is_encoded_into_the_path(self) -> None:
         self.answer("vm")
-        with self.assertRaises(thunder.InvalidRequestError):
-            await self.client._resolve_image(
-                thunder.Image.from_snapshot("snap-abc"), timing_sensitive=True
-            )
-        self.assertEqual(self.requests, [])
+        await self.client._resolve_image(thunder.Image.from_snapshot("snap-a?b#c"))
+        self.assertEqual(self.requests, [("GET", "/sandbox-images/snap-a%3Fb%23c", None)])
+
+    async def test_snapshot_is_not_checked_against_timing_sensitive(self) -> None:
+        # Whether a snapshot restores as the sandbox asks is the API's call:
+        # either form of snapshot image resolves for either kind of sandbox.
+        for mode, timing_sensitive in (("vm", True), (None, False), (None, True), ("vm", False)):
+            with self.subTest(mode=mode, timing_sensitive=timing_sensitive):
+                self.requests.clear()
+                self.answer(mode)
+                await self.client._resolve_image(
+                    thunder.Image.from_snapshot("snap-abc"), timing_sensitive=timing_sensitive
+                )
+                self.assertEqual(self.requests, [("GET", "/sandbox-images/snap-abc", None)])
 
     async def test_timing_sensitive_build_asks_for_the_container_image(self) -> None:
         self.answer(None)
