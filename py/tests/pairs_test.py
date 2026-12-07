@@ -166,6 +166,8 @@ class WiringTest(unittest.TestCase):
             ("Sandbox.get_command", sandbox.get_command, sandbox.get_command_async),
             ("Filesystem.upload", lambda: sandbox.filesystem.upload("x", "/x"), lambda: sandbox.filesystem.upload_async("x", "/x")),
             ("Filesystem.download", lambda: sandbox.filesystem.download("/x", "x"), lambda: sandbox.filesystem.download_async("/x", "x")),
+            ("Filesystem.start_upload", lambda: sandbox.filesystem.start_upload("x", "/x"), lambda: sandbox.filesystem.start_upload_async("x", "/x")),
+            ("Filesystem.start_download", lambda: sandbox.filesystem.start_download("/x", "x"), lambda: sandbox.filesystem.start_download_async("/x", "x")),
             ("Network.update_policy", sandbox.network.update_policy, sandbox.network.update_policy_async),
             ("Process.refresh", process.refresh, process.refresh_async),
             ("Process.poll", process.poll, process.poll_async),
