@@ -982,9 +982,11 @@ class Sandbox:
           own environment. ``gateway_enabled`` is known only once the
           sandbox is ready, and neither channel reaches it before then, so
           a call made earlier waits for the sandbox's startup to end first,
-          for up to ``CHANNEL_STARTUP_TIMEOUT_SECONDS``: a queued sandbox
-          has no scheduling timeout of its own. It raises
-          ``SandboxTimeoutError`` if the sandbox is still starting then, and
+          for up to ``CHANNEL_STARTUP_TIMEOUT_SECONDS``, plus the restore's
+          budget for a sandbox this handle restored from a snapshot (the
+          same as ``wait_until_ready``'s default): a queued sandbox has no
+          scheduling timeout of its own. It raises ``SandboxTimeoutError``
+          if the sandbox is still starting then, and
           ``SandboxFailedError`` if startup ended other than ready; neither
           chooses a channel, so a later call chooses again.
         - Of sandboxes from before SDK 1.0, one with an image runs it as a
@@ -1002,7 +1004,8 @@ class Sandbox:
             if not await self._wait_for_startup(time.monotonic() + timeout_sec):
                 raise SandboxTimeoutError(
                     f"sandbox {self.id} did not become ready within {timeout_sec:g} "
-                    "seconds; wait_until_ready waits longer"
+                    "seconds; to wait longer, call wait_until_ready with a longer "
+                    "timeout_sec (or None) first"
                 )
             if self._info.status is not SandboxStatus.READY:
                 raise SandboxFailedError(
