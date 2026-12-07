@@ -823,6 +823,11 @@ class Sandbox:
         - ``capture_stdout``, ``capture_stderr``: keep the stream to be read
           from ``Process.stdout`` and ``stderr``; otherwise it's discarded.
           Default: both kept. Stdin is never kept, so it can carry secrets.
+          A sandbox created with SDK 1.0 or later keeps the newest 192 to
+          256 MiB of each stream, on its own disk: reading further behind
+          skips what it no longer has, with a warning logged. A
+          long-running process whose output nobody reads is best started
+          with neither kept.
         - ``retain``: keep the process's output after it has ended, until
           ``Process.cleanup``, so it can still be read through
           ``get_process``. Without a PTY only. Default False: the output is
