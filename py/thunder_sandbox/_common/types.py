@@ -248,8 +248,9 @@ class TransferProgress:
 
     phase: TransferPhase
     #: Bytes sent (upload) or received (download) so far. It never goes
-    #: backwards: after a connection is lost and the transfer resumes, it
-    #: holds until the transfer passes where it had got to.
+    #: backwards across a resume: after a connection is lost, it holds until
+    #: the transfer passes where it had got to. If the sandbox has to start a
+    #: download over, the counts start over with it.
     bytes_done: int | None = None
     #: The transfer's total; None until known. An upload knows it once
     #: packed; a download learns it partway through.

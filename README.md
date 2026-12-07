@@ -222,9 +222,10 @@ transfer.wait()
 
 `bytes_total` is None until it is known: an upload knows it once the source is
 packed, and a download learns it partway through. The counts include a little
-packing overhead, and never go backwards. Sandboxes created before SDK 1.0
-report only the phase. A transfer runs to the end whether or not anyone waits
-for it; `wait(timeout_sec=...)` limits only the wait, while `upload`'s and
+packing overhead. They never go backwards when a lost connection is resumed,
+but start over if the sandbox has to begin a download again. Sandboxes created
+before SDK 1.0 report only the phase. A transfer runs to the end whether or not
+anyone waits for it; `wait(timeout_sec=...)` limits only the wait, while `upload`'s and
 `download`'s own `timeout_sec` bounds the transfer.
 
 Relative sandbox paths, here and in `exec`'s `workdir`, start from `/` (on a

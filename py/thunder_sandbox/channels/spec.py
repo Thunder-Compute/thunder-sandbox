@@ -400,6 +400,11 @@ class TransferMeter:
         if done > (self.progress.bytes_done or 0):
             self.progress = dataclasses.replace(self.progress, bytes_done=done)
 
+    def restarted(self) -> None:
+        """The transfer starts over from nothing, possibly at another length:
+        its counts start over too."""
+        self.progress = TransferProgress(TransferPhase.TRANSFERRING, 0, None)
+
 
 @dataclass(frozen=True)
 class UploadRequest:

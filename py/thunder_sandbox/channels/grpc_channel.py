@@ -733,9 +733,12 @@ class GRPCChannel(ExecutionChannel):
                 except (grpc.aio.AioRpcError, _GatewayUnavailable) as exc:
                     await retry.failed(exc)
                     offset = None
+                    _resending(meter)
                     continue
                 if reply.done:
                     return TransferResult(os.fsdecode(reply.path))
+                # The sandbox has less than all of it: the rest is sent again.
+                _resending(meter)
                 if offset is not None and reply.offset <= offset:
                     raise SandboxFailedError(f"{what}: the sandbox accepted no data")
                 offset = reply.offset
@@ -847,6 +850,8 @@ class GRPCChannel(ExecutionChannel):
                     size = None
                     spool.seek(0)
                     spool.truncate()
+                    if meter is not None:
+                        meter.restarted()
                 await retry.failed(exc)
 
     # ------------------------------------------------------------ metrics
@@ -1779,6 +1784,13 @@ def _download_size(known: int | None, reported: int, what: str) -> int:
 async def _messages(items: list[T]) -> AsyncIterator[T]:
     for item in items:
         yield item
+
+
+def _resending(meter: TransferMeter | None) -> None:
+    """An upload call ended without the sandbox taking all of it: bytes move
+    again, so it is no longer FINISHING. The count holds where it got to."""
+    if meter is not None and meter.progress.phase is TransferPhase.FINISHING:
+        meter.phase(TransferPhase.TRANSFERRING)
 
 
 async def _upload_messages(

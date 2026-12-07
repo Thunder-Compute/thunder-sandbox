@@ -598,6 +598,67 @@ class TransferProgressTest(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(meter.progress, TransferProgress(TransferPhase.TRANSFERRING, 5, 5))
 
+    async def test_an_upload_sending_again_is_not_finishing(self) -> None:
+        # The last chunk went out but the call failed: what is sent again is
+        # TRANSFERRING, and the count holds at the total.
+        assert direct is not None
+        meter = TransferMeter()
+        phases: list[Any] = []
+        calls = 0
+
+        async def upload(messages: Any, *, metadata: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            async for _ in messages:
+                pass
+            phases.append(meter.progress)
+            if calls == 1:
+                raise rpc_error(grpc.StatusCode.UNAVAILABLE)
+            if calls == 2:  # asked where to resume
+                return pb.UploadResponse(done=False, offset=1024)
+            return pb.UploadResponse(done=True, path=b"/dst/src")
+
+        connection = mock.Mock()
+        connection.sandbox.Upload = upload
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root, "src")
+            source.mkdir()
+            (source / "file").write_bytes(b"x" * 5000)
+            with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+                await transfer_channel(connection).upload(UploadRequest(source, "/dst", meter=meter))
+        total = phases[0].bytes_total
+        self.assertEqual(phases, [
+            TransferProgress(TransferPhase.FINISHING, total, total),
+            TransferProgress(TransferPhase.TRANSFERRING, total, total),
+            TransferProgress(TransferPhase.FINISHING, total, total),
+        ])
+
+    async def test_a_restarted_download_counts_from_nothing(self) -> None:
+        assert direct is not None
+
+        def chunk(offset: int, data: bytes, eof: bool, size: int) -> Any:
+            return pb.TransferChunk(offset=offset, data=data, eof=eof, size=size)
+
+        class Aborting(FakeDownload):
+            async def _iterate(self) -> Any:
+                for item in self._chunks:
+                    yield item
+                raise rpc_error(grpc.StatusCode.ABORTED)
+
+        meter = TransferMeter()
+        connection = mock.Mock()
+        connection.sandbox.Download = mock.Mock(side_effect=[
+            Aborting([chunk(0, b"abcdef", False, 8)]),
+            FakeDownload([chunk(0, b"abc", False, 3), chunk(3, b"", True, 3)]),
+        ])
+        spool = io.BytesIO()
+        channel = transfer_channel(connection)
+        channel._recover = mock.AsyncMock()  # type: ignore[method-assign]
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+            await channel._receive("/src", False, spool, "download", meter)
+        self.assertEqual(spool.getvalue(), b"abc")
+        self.assertEqual(meter.progress, TransferProgress(TransferPhase.TRANSFERRING, 3, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

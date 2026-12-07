@@ -42,6 +42,14 @@ class MeterTest(unittest.TestCase):
         meter.phase(Phase.FINISHING)
         self.assertEqual(meter.progress, Progress(Phase.FINISHING, 100, 100))
 
+    def test_a_restart_starts_the_counts_over(self) -> None:
+        meter = TransferMeter()
+        meter.transferring()
+        meter.total(100)
+        meter.moved(80)
+        meter.restarted()
+        self.assertEqual(meter.progress, Progress(Phase.TRANSFERRING, 0, None))
+
     def test_a_phase_only_channel_reports_no_counts(self) -> None:
         meter = TransferMeter()
         meter.phase(Phase.TRANSFERRING)
