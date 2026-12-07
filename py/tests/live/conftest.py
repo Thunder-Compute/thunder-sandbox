@@ -5,8 +5,8 @@ non-default API). Every test that needs a sandbox runs once per mode this SDK
 can create:
 
 - ``vm``: the image booted as the whole VM, as root (the gRPC channel).
-- ``ts``: ``timing_sensitive``, the image as a gVisor container (the SSH
-  channel).
+- ``ts``: ``timing_sensitive``, the image as a gVisor container (also the
+  gRPC channel).
 
 Sandboxes from before SDK 1.0 (a container in a VM, or the VM itself without
 an image) can only be made by an older SDK, so ``legacy_test.py`` attaches to
