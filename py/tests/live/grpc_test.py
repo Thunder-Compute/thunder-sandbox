@@ -40,7 +40,7 @@ def test_a_ready_vm_root_sandbox_uses_grpc(vm: thunder.Sandbox) -> None:
 
 
 def test_first_call_right_after_ready(make_sandbox) -> None:  # type: ignore[no-untyped-def]
-    """The networker endpoint and the gateways can lag readiness by seconds;
+    """The gateways can lag readiness by seconds;
     the first call right after wait_until_ready must still succeed."""
     sandbox = make_sandbox("vm", label="first", wait=False)
     sandbox.wait_until_ready()
