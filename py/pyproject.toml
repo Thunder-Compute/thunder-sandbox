@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "thunder-sandbox"
+version = "1.0.0"
+description = "Create and control Thunder GPU sandboxes from Python"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [
+    { name = "Thunder GPU, Inc.", email = "support@thundercompute.com" },
+]
+requires-python = ">=3.10"
+dependencies = [
+    "aiohttp>=3.9",
+    "asyncssh>=2.21.1",
+    # The gRPC channel, which sandboxes created with SDK 1.0 or later use. Its
+    # generated code needs at least these versions; it is generated with an old
+    # protoc on purpose, so the SDK installs beside packages that pin protobuf
+    # 5 or 6.
+    "grpcio>=1.66.2",
+    "protobuf>=5.27.2",
+]
+keywords = ["cloud", "gpu", "sandbox", "thunder"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://www.thundercompute.com"
+Repository = "https://github.com/Thunder-Compute/thunder-sandbox"
+Issues = "https://github.com/Thunder-Compute/thunder-sandbox/issues"
+
+# The package is thunder_sandbox, beside its tests in tests (not shipped).
+# Releases are tagged py/v{version}.
+[tool.setuptools]
+packages = [
+    "thunder_sandbox",
+    "thunder_sandbox._common",
+    "thunder_sandbox.channels",
+    "thunder_sandbox.channels._rpc",
+]
+
+[tool.setuptools.package-data]
+thunder_sandbox = ["py.typed"]
+"thunder_sandbox.channels._rpc" = ["*.pyi"]

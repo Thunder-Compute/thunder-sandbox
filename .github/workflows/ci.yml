@@ -35,6 +35,10 @@ jobs:
             python-version: "3.14"
           - os: windows-latest
             python-version: "3.14"
+    defaults:
+      run:
+        # The Python package is self-contained in py/.
+        working-directory: py
 
     steps:
       - name: Check out repository
@@ -49,7 +53,7 @@ jobs:
         run: python -m pip install -e .
 
       - name: Run unit tests
-        run: python -m unittest discover -v -s test -p "*_test.py"
+        run: python -m unittest discover -v -s tests -t . -p "*_test.py"
 
   package:
     needs: test

@@ -1,0 +1,670 @@
+"""The gRPC channel against a fake sandbox: stdin, refusals, statuses, the
+token's lifetime and the gateway connection's."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from thunder_sandbox._common.exceptions import (
+    AuthenticationError,
+    ConflictError,
+    ConnectionError,
+    RateLimitError,
+    SandboxFailedError,
+    ServiceUnavailableError,
+)
+from thunder_sandbox._common.types import TransferPhase, TransferProgress
+from thunder_sandbox.channels.spec import ExecState, ExecStatus, ExitReason, TransferMeter, UploadRequest
+
+try:
+    import grpc
+
+    from thunder_sandbox.channels import grpc_channel as direct
+    from thunder_sandbox.channels._rpc import thunder_sandbox_pb2 as pb
+except ImportError:  # grpcio and protobuf, dependencies of the package
+    direct = None  # type: ignore[assignment]
+
+EXEC_ID = "e" * 32
+needs_grpc = unittest.skipIf(direct is None, "needs grpcio and protobuf installed")
+
+
+def refused(message: str = "refused") -> SandboxFailedError:
+    """What ``_unary`` raises for a FAILED_PRECONDITION."""
+    return SandboxFailedError(message, code="FAILED_PRECONDITION")
+
+
+class FakeSandbox:
+    """The sandbox's side of Input and Status, through ``_unary``."""
+
+    def __init__(self, *, accepted: int = 0, state: int = 0) -> None:
+        self.accepted = accepted
+        self.closed = False
+        self.inputs: list[list[Any]] = []
+        self.state = state or pb.ExecStatus.STATE_RUNNING
+        self.refuse_input = False
+
+    async def unary(self, what: str, call: Any) -> Any:
+        connection = mock.Mock()
+        connection.sandbox.Input = self.input
+        connection.sandbox.Status = self.status
+        connection.sandbox.Resize = self.resize
+        return await call(connection, ())
+
+    async def input(self, messages: Any, *, metadata: Any) -> Any:
+        chunks = [chunk async for chunk in messages]
+        self.inputs.append(chunks)
+        if self.refuse_input:
+            raise refused()
+        for chunk in chunks:
+            if chunk.offset <= self.accepted < chunk.offset + len(chunk.data):
+                self.accepted = chunk.offset + len(chunk.data)
+            self.closed = self.closed or chunk.eof
+        return pb.InputResponse(offset=self.accepted, closed=self.closed)
+
+    async def status(self, request: Any, *, metadata: Any) -> Any:
+        return pb.ExecStatus(state=self.state)
+
+    async def resize(self, request: Any, *, metadata: Any) -> Any:
+        raise refused()
+
+
+def handle(sandbox: FakeSandbox, **fields: Any) -> Any:
+    assert direct is not None
+    channel = mock.Mock(_sandbox_id="sbx-1", _unary=sandbox.unary)
+
+    async def status(exec_id: str) -> ExecStatus:
+        return direct._status_from_pb(exec_id, await sandbox.status(None, metadata=()))
+
+    channel._status = status
+    return direct._DirectHandle(channel, EXEC_ID, ExecStatus(EXEC_ID, ExecState.RUNNING), **fields)
+
+
+@needs_grpc
+class StdinTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_handle_from_exec_asks_where_stdin_is_before_writing(self) -> None:
+        # An exec_id sent again finds the process an earlier handle wrote 5
+        # bytes to: from 0, this handle's first 5 would read as ones it has.
+        sandbox = FakeSandbox(accepted=5)
+        process = handle(sandbox, stdin=True)
+        await process.write_stdin(b"hello")
+        self.assertEqual(sandbox.accepted, 10)
+        query, write = sandbox.inputs
+        self.assertEqual([(c.offset, c.data) for c in query], [(0, b"")])
+        self.assertEqual([(c.offset, c.data) for c in write], [(5, b"hello")])
+
+    async def test_an_attached_handle_learns_it_has_stdin(self) -> None:
+        sandbox = FakeSandbox()
+        process = handle(sandbox)
+        await process.write_stdin(b"x")
+        self.assertIs(process._stdin, True)
+        await process.close_stdin()
+        self.assertTrue(sandbox.closed)
+
+
+@needs_grpc
+class RefusalTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_running_attached_process_refused_stdin_has_none(self) -> None:
+        sandbox = FakeSandbox()
+        sandbox.refuse_input = True
+        with self.assertRaises(io.UnsupportedOperation):
+            await handle(sandbox).write_stdin(b"x")
+
+    async def test_an_ended_attached_process_refused_stdin_is_ended(self) -> None:
+        # Refused because it ended, not for want of stdin: raised as it came.
+        sandbox = FakeSandbox(state=pb.ExecStatus.STATE_ENDED)
+        sandbox.refuse_input = True
+        with self.assertRaises(SandboxFailedError) as caught:
+            await handle(sandbox).write_stdin(b"x")
+        self.assertNotIsInstance(caught.exception, io.UnsupportedOperation)
+
+    async def test_a_process_known_to_have_stdin_raises_the_refusal_as_it_came(self) -> None:
+        sandbox = FakeSandbox()
+        sandbox.refuse_input = True
+        with self.assertRaises(SandboxFailedError):
+            await handle(sandbox, stdin=True).write_stdin(b"x")
+
+    async def test_a_running_attached_process_refused_resize_has_no_terminal(self) -> None:
+        with self.assertRaises(io.UnsupportedOperation):
+            await handle(FakeSandbox()).resize(24, 80)
+        with self.assertRaises(SandboxFailedError):
+            await handle(FakeSandbox(), pty=True).resize(24, 80)
+
+    def test_errors_carry_the_status_name(self) -> None:
+        assert direct is not None
+        exc = mock.Mock(spec=grpc.aio.AioRpcError)
+        exc.code.return_value = grpc.StatusCode.FAILED_PRECONDITION
+        exc.details.return_value = "process has ended"
+        error = direct._error(exc, "stdin")
+        self.assertIsInstance(error, SandboxFailedError)
+        self.assertEqual(error.code, "FAILED_PRECONDITION")
+        exc.code.return_value = grpc.StatusCode.NOT_FOUND
+        self.assertEqual(direct._error(exc, "status").code, "NOT_FOUND")
+
+
+@needs_grpc
+class StatusTest(unittest.TestCase):
+    def test_ended_with_no_reason_is_interrupted(self) -> None:
+        assert direct is not None
+        status = direct._status_from_pb(EXEC_ID, pb.ExecStatus(state=pb.ExecStatus.STATE_ENDED))
+        self.assertEqual((status.reason, status.returncode), (ExitReason.INTERRUPTED, None))
+
+
+@needs_grpc
+class TokenTest(unittest.IsolatedAsyncioTestCase):
+    async def lifetime(self, expires_in: timedelta) -> float:
+        """How long, by the local monotonic clock, a token is kept."""
+        assert direct is not None
+        client = mock.Mock()
+        client._request = mock.AsyncMock(return_value={
+            "token": "t", "expiresAt": (datetime.now(timezone.utc) + expires_in).isoformat(),
+        })
+        tokens = direct._TokenSource(client, lambda: mock.Mock(id="sbx-1", workspace_id="w"))
+        with mock.patch.object(direct.time, "monotonic", return_value=1000.0):
+            await tokens.get()
+        return tokens._renew_at - 1000.0
+
+    async def test_a_token_is_renewed_a_margin_before_it_expires(self) -> None:
+        assert direct is not None
+        kept = await self.lifetime(timedelta(minutes=15))
+        self.assertAlmostEqual(kept, 900 - direct.TOKEN_REFRESH_MARGIN_SEC, delta=2)
+
+    async def test_a_token_already_expired_by_the_local_clock_is_still_kept(self) -> None:
+        # A local clock ahead of Thunder's: otherwise every call fetches one.
+        assert direct is not None
+        for expires_in in (timedelta(minutes=-30), timedelta(seconds=30)):
+            with self.subTest(expires_in=expires_in):
+                kept = await self.lifetime(expires_in)
+                self.assertEqual(kept, direct._SKEWED_TOKEN_LIFETIME_SEC - direct.TOKEN_REFRESH_MARGIN_SEC)
+
+
+    def source(self, *answers: Any) -> Any:
+        assert direct is not None
+        client = mock.Mock()
+        client._request = mock.AsyncMock(side_effect=list(answers))
+        return direct._TokenSource(client, lambda: mock.Mock(id="sbx-1", workspace_id="w"))
+
+    def issued(self, minutes: int = 15) -> dict[str, str]:
+        expires = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+        return {"token": f"t{minutes}", "expiresAt": expires.isoformat()}
+
+    async def test_a_renewal_that_cant_be_made_keeps_a_valid_token(self) -> None:
+        assert direct is not None
+        tokens = self.source(self.issued(), ConnectionError("down"), self.issued(14))
+        with mock.patch.object(direct.time, "monotonic", return_value=1000.0):
+            self.assertEqual(await tokens.get(), "t15")
+        due = tokens._renew_at + 1
+        with mock.patch.object(direct.time, "monotonic", return_value=due):
+            self.assertEqual(await tokens.get(), "t15")
+            # The next call tries again.
+            self.assertEqual(await tokens.get(), "t14")
+
+    async def test_an_expired_token_is_not_kept(self) -> None:
+        assert direct is not None
+        tokens = self.source(self.issued(), ConnectionError("down"))
+        with mock.patch.object(direct.time, "monotonic", return_value=1000.0):
+            await tokens.get()
+        with mock.patch.object(direct.time, "monotonic", return_value=tokens._expires_at):
+            with self.assertRaises(direct._GatewayUnavailable):
+                await tokens.get()
+
+    async def test_a_renewal_asked_for_is_not_skipped(self) -> None:
+        # After a refusal the cached token is no good.
+        assert direct is not None
+        tokens = self.source(self.issued(), ConnectionError("down"))
+        await tokens.get()
+        with self.assertRaises(direct._GatewayUnavailable):
+            await tokens.get(renew=True)
+
+
+@needs_grpc
+class ApiRequestTest(unittest.IsolatedAsyncioTestCase):
+    """How a call's requests to the API (token, gateways) fail."""
+
+    async def request(self, *answers: Any) -> Any:
+        assert direct is not None
+        client = mock.Mock()
+        client._request = mock.AsyncMock(side_effect=list(answers))
+        return await direct._api_request(client, lambda: mock.Mock(id="sbx-1"), "POST", "/x")
+
+    async def test_what_may_pass_is_retried(self) -> None:
+        assert direct is not None
+        for error in (
+            ConnectionError("reset"),
+            ServiceUnavailableError("busy", code="service_unavailable", status=503),
+            RateLimitError("slow down", status=429),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with self.assertRaises(direct._GatewayUnavailable) as caught:
+                    await self.request(error)
+                self.assertIs(caught.exception.__cause__, error)
+
+    async def test_a_sandbox_not_ready_is_retried_while_it_runs(self) -> None:
+        assert direct is not None
+        not_ready = ConflictError("not ready", code="sandbox_not_ready", status=409)
+        for status in ({"status": "ready"}, {"status": "created"}, ConnectionError("down")):
+            with self.subTest(status=status):
+                with self.assertRaises(direct._GatewayUnavailable):
+                    await self.request(not_ready, status)
+
+    async def test_a_stopped_sandbox_fails_at_once(self) -> None:
+        not_ready = ConflictError("stopped", code="sandbox_not_ready", status=409)
+        for status in ("finished", "failed"):
+            with self.subTest(status=status):
+                with self.assertRaisesRegex(SandboxFailedError, "no longer running"):
+                    await self.request(not_ready, {"status": status})
+
+    async def test_other_refusals_are_raised_as_they_came(self) -> None:
+        for error in (
+            ConflictError("other", code="something_else", status=409),
+            AuthenticationError("bad token", status=401),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with self.assertRaises(type(error)) as caught:
+                    await self.request(error)
+                self.assertIs(caught.exception, error)
+
+
+@needs_grpc
+class RetryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_call_waits_out_an_api_outage(self) -> None:
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        connection = mock.Mock(users=0, dropped=False)
+        channel._select = mock.AsyncMock(  # type: ignore[method-assign]
+            side_effect=[direct._GatewayUnavailable("down"), direct._GatewayUnavailable("down"), connection]
+        )
+        channel._metadata = mock.AsyncMock(return_value=())  # type: ignore[method-assign]
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+            answer = await channel._unary("a call", mock.AsyncMock(return_value="done"))
+        self.assertEqual(answer, "done")
+        self.assertEqual(channel._select.await_count, 3)
+
+    async def test_a_token_that_cant_be_renewed_yet_is_retried(self) -> None:
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        channel._tokens.get = mock.AsyncMock(  # type: ignore[method-assign]
+            side_effect=direct._GatewayUnavailable("down")
+        )
+        channel._recover = mock.AsyncMock()  # type: ignore[method-assign]
+        retry = direct._Retry(channel, "a call")
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+            await retry.failed(rpc_error(grpc.StatusCode.UNAUTHENTICATED))
+        channel._recover.assert_awaited_once()
+
+    async def test_a_refusal_after_a_failed_renewal_renews_again(self) -> None:
+        # The renewal that failed doesn't count: the next refusal renews,
+        # and the call carries on once a token is had.
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        channel._tokens.get = mock.AsyncMock(  # type: ignore[method-assign]
+            side_effect=[direct._GatewayUnavailable("down"), "t2"]
+        )
+        channel._recover = mock.AsyncMock()  # type: ignore[method-assign]
+        retry = direct._Retry(channel, "a call")
+        refused = rpc_error(grpc.StatusCode.UNAUTHENTICATED)
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+            await retry.failed(refused)  # renewal fails: retried as an outage
+            await retry.failed(refused)  # renews again, and succeeds
+        self.assertEqual(channel._tokens.get.await_count, 2)
+        # Renewed once since the last progress: a refusal of the new token is raised.
+        with self.assertRaises(AuthenticationError):
+            await retry.failed(refused)
+
+
+def rpc_error(code: Any) -> Any:
+    assert direct is not None
+    return grpc.aio.AioRpcError(code, grpc.aio.Metadata(), grpc.aio.Metadata(), details="no")
+
+
+@needs_grpc
+class SelectTest(unittest.IsolatedAsyncioTestCase):
+    """Which answer ``_select`` gives when gateways refuse."""
+
+    async def select(self, *answers: Any) -> Any:
+        assert direct is not None
+        client = mock.Mock()
+        client._request = mock.AsyncMock(return_value={
+            "gateways": [{"address": f"g{i}:443"} for i in range(len(answers))],
+        })
+        channel = direct.GRPCChannel(client, lambda: mock.Mock(id="sbx-1"))
+        channel._metadata = mock.AsyncMock(return_value=())  # type: ignore[method-assign]
+        channel._watch = mock.Mock()  # type: ignore[method-assign]
+        connections = {}
+
+        def open_(address: str, gateways: Any) -> Any:
+            connection = mock.Mock(address=address)
+            connection.channel.close = mock.AsyncMock()
+            connections[address] = connection
+            return connection
+
+        async def probe(connection: Any, metadata: Any) -> Any:
+            answer = answers[int(connection.address[1])]
+            if isinstance(answer, BaseException):
+                raise answer
+            return None if answer is None else direct._Probe(connection, 0.01, 0, answer)
+
+        channel._probe = probe  # type: ignore[method-assign]
+        with mock.patch.object(direct, "_open", open_):
+            return await channel._select()
+
+    async def test_a_refusal_is_ignored_when_another_gateway_serves(self) -> None:
+        chosen = await self.select(rpc_error(grpc.StatusCode.UNAUTHENTICATED), True)
+        self.assertEqual(chosen.address, "g1:443")
+
+    async def test_a_refusal_is_the_answer_when_no_gateway_serves(self) -> None:
+        with self.assertRaises(grpc.aio.AioRpcError) as caught:
+            await self.select(None, rpc_error(grpc.StatusCode.NOT_FOUND), False)
+        self.assertIs(caught.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+    async def test_no_gateway_serving_and_none_refusing_is_retried(self) -> None:
+        assert direct is not None
+        with self.assertRaisesRegex(direct._GatewayUnavailable, "may still be starting"):
+            await self.select(None, False)
+
+    async def listing(self, error: Exception) -> Any:
+        assert direct is not None
+        client = mock.Mock()
+        client._request = mock.AsyncMock(side_effect=error)
+        channel = direct.GRPCChannel(client, lambda: mock.Mock(id="sbx-1"))
+        return await channel._select()
+
+    async def test_no_gateway_ready_at_the_api_is_retried(self) -> None:
+        assert direct is not None
+        error = ServiceUnavailableError("none", code="sandbox_gateway_unavailable", status=503)
+        with self.assertRaises(direct._GatewayUnavailable) as caught:
+            await self.listing(error)
+        self.assertIs(caught.exception.__cause__, error)
+
+    async def test_another_outage_at_the_api_is_retried_too(self) -> None:
+        assert direct is not None
+        error = ServiceUnavailableError("busy", code="service_unavailable", status=503)
+        with self.assertRaises(direct._GatewayUnavailable) as caught:
+            await self.listing(error)
+        self.assertIs(caught.exception.__cause__, error)
+
+
+@needs_grpc
+class ProbeRefusalTest(unittest.IsolatedAsyncioTestCase):
+    async def probe(self, code: Any) -> Any:
+        assert direct is not None
+        connection = mock.Mock()
+        connection.channel.channel_ready = mock.AsyncMock()
+        connection.gateway.Probe = mock.AsyncMock(side_effect=rpc_error(code))
+        channel = object.__new__(direct.GRPCChannel)
+        channel._info = lambda: mock.Mock(id="sbx-1")  # type: ignore[attr-defined]
+        return await channel._probe(connection, ())
+
+    async def test_refusals_every_gateway_would_give_are_raised(self) -> None:
+        assert direct is not None
+        for code in direct._PROBE_REFUSALS:
+            with self.subTest(code=code), self.assertRaises(grpc.aio.AioRpcError):
+                await self.probe(code)
+
+    async def test_a_gateway_failing_otherwise_is_unreachable(self) -> None:
+        for code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED,
+                     grpc.StatusCode.INTERNAL):
+            with self.subTest(code=code):
+                self.assertIsNone(await self.probe(code))
+
+
+@needs_grpc
+class WatchTest(unittest.IsolatedAsyncioTestCase):
+    """A gateway's GOAWAY leaves the channel idle; the next call chooses again."""
+
+    async def watched(self, *states: Any) -> tuple[Any, Any]:
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        connection = mock.Mock(dropped=False, users=0)
+        connection.channel.get_state = mock.Mock(side_effect=list(states))
+        connection.channel.wait_for_state_change = mock.AsyncMock()
+        connection.channel.close = mock.AsyncMock()
+        channel._connection = connection
+        channel._watch(connection)
+        await asyncio.wait_for(connection.watcher, 5)
+        return channel, connection
+
+    async def test_an_idle_channel_is_dropped(self) -> None:
+        C = grpc.ChannelConnectivity
+        channel, connection = await self.watched(C.READY, C.READY, C.IDLE)
+        self.assertIsNone(channel._connection)
+        self.assertTrue(connection.dropped)
+        connection.channel.close.assert_awaited()
+
+    async def test_a_closed_channel_is_left_alone(self) -> None:
+        C = grpc.ChannelConnectivity
+        channel, connection = await self.watched(C.READY, C.SHUTDOWN)
+        self.assertIs(channel._connection, connection)
+        self.assertFalse(connection.dropped)
+
+
+class FakeDownload:
+    """A Download call: its chunks, and ``cancel``."""
+
+    def __init__(self, chunks: list[Any]) -> None:
+        self._chunks = chunks
+
+    def __aiter__(self) -> Any:
+        return self._iterate()
+
+    async def _iterate(self) -> Any:
+        for chunk in self._chunks:
+            yield chunk
+
+    def cancel(self) -> None:
+        pass
+
+
+def transfer_channel(connection: Any) -> Any:
+    """A gRPC channel whose every call goes to ``connection``."""
+    assert direct is not None
+    channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+
+    @contextlib.asynccontextmanager
+    async def using() -> Any:
+        yield connection, ()
+
+    channel._using = using  # type: ignore[method-assign]
+    return channel
+
+
+@needs_grpc
+class TransferSizeTest(unittest.IsolatedAsyncioTestCase):
+    """An upload states its stream's length; a download's reported length is
+    checked against what arrives."""
+
+    async def test_an_upload_states_the_length_of_the_stream_it_sends(self) -> None:
+        assert direct is not None
+        received: list[Any] = []
+
+        async def upload(messages: Any, *, metadata: Any) -> Any:
+            received.extend([message async for message in messages])
+            return pb.UploadResponse(done=True, path=b"/dst/src")
+
+        connection = mock.Mock()
+        connection.sandbox.Upload = upload
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root, "src")
+            source.mkdir()
+            (source / "file").write_bytes(b"x" * 5000)
+            await transfer_channel(connection).upload(UploadRequest(source, "/dst"))
+        opening, *chunks = received
+        self.assertTrue(opening.request.HasField("size"))
+        self.assertEqual(opening.request.size, sum(len(m.chunk.data) for m in chunks))
+        self.assertTrue(chunks[-1].chunk.eof)
+
+    async def receive(self, *chunks: tuple[int, bytes, bool, int | None]) -> bytes:
+        def chunk(offset: int, data: bytes, eof: bool, size: int | None) -> Any:
+            message = pb.TransferChunk(offset=offset, data=data, eof=eof)
+            if size is not None:
+                message.size = size
+            return message
+
+        connection = mock.Mock()
+        connection.sandbox.Download = mock.Mock(
+            return_value=FakeDownload([chunk(*c) for c in chunks])
+        )
+        spool = io.BytesIO()
+        await transfer_channel(connection)._receive("/src", False, spool, "download")
+        return spool.getvalue()
+
+    async def test_a_length_reported_late_is_met(self) -> None:
+        data = await self.receive((0, b"abc", False, None), (3, b"de", False, 5), (5, b"", True, 5))
+        self.assertEqual(data, b"abcde")
+
+    async def test_a_sandbox_reporting_no_length_is_trusted_as_before(self) -> None:
+        data = await self.receive((0, b"abc", False, None), (3, b"", True, None))
+        self.assertEqual(data, b"abc")
+
+    async def test_a_stream_ending_short_of_its_length_fails(self) -> None:
+        with self.assertRaisesRegex(SandboxFailedError, "at byte 3 of the 5"):
+            await self.receive((0, b"abc", False, 5), (3, b"", True, 5))
+
+    async def test_a_stream_running_past_its_length_fails(self) -> None:
+        with self.assertRaisesRegex(SandboxFailedError, "more than the 2 bytes"):
+            await self.receive((0, b"abc", True, 2))
+
+    async def test_a_length_that_changes_fails(self) -> None:
+        with self.assertRaisesRegex(SandboxFailedError, "as 5, then 6"):
+            await self.receive((0, b"abc", False, 5), (3, b"de", True, 6))
+
+
+
+@needs_grpc
+class TransferProgressTest(unittest.IsolatedAsyncioTestCase):
+    """What the gRPC channel reports to a transfer's meter."""
+
+    async def test_an_upload_counts_what_it_sends_against_its_total(self) -> None:
+        assert direct is not None
+        seen: list[Any] = []
+        meter = TransferMeter()
+
+        async def upload(messages: Any, *, metadata: Any) -> Any:
+            async for _ in messages:
+                seen.append(meter.progress)
+            seen.append(meter.progress)
+            return pb.UploadResponse(done=True, path=b"/dst/src")
+
+        connection = mock.Mock()
+        connection.sandbox.Upload = upload
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root, "src")
+            source.mkdir()
+            (source / "file").write_bytes(os.urandom(3 * 1024 * 1024))
+            await transfer_channel(connection).upload(UploadRequest(source, "/dst", meter=meter))
+        total = seen[0].bytes_total
+        self.assertIsNotNone(total)
+        self.assertEqual(seen[0], TransferProgress(TransferPhase.TRANSFERRING, 0, total))
+        done = [progress.bytes_done for progress in seen]
+        self.assertEqual(done, sorted(done))
+        self.assertGreater(len(set(done)), 2)  # counted chunk by chunk
+        self.assertEqual(seen[-1], TransferProgress(TransferPhase.FINISHING, total, total))
+
+    async def test_a_download_learns_its_total_partway(self) -> None:
+        def chunk(offset: int, data: bytes, eof: bool, size: int | None) -> Any:
+            message = pb.TransferChunk(offset=offset, data=data, eof=eof)
+            if size is not None:
+                message.size = size
+            return message
+
+        meter = TransferMeter()
+        seen: list[Any] = []
+
+        class Recording(FakeDownload):
+            async def _iterate(self) -> Any:
+                for item in self._chunks:
+                    seen.append(meter.progress)
+                    yield item
+                seen.append(meter.progress)
+
+        connection = mock.Mock()
+        connection.sandbox.Download = mock.Mock(return_value=Recording([
+            chunk(0, b"abc", False, None), chunk(3, b"de", False, 5), chunk(5, b"", True, 5),
+        ]))
+        await transfer_channel(connection)._receive("/src", False, io.BytesIO(), "download", meter)
+        # Before each chunk is handled: no total until the sandbox sends one.
+        self.assertEqual(seen, [
+            TransferProgress(TransferPhase.PREPARING),
+            TransferProgress(TransferPhase.TRANSFERRING, 3, None),
+            TransferProgress(TransferPhase.TRANSFERRING, 5, 5),
+        ])
+        self.assertEqual(meter.progress, TransferProgress(TransferPhase.TRANSFERRING, 5, 5))
+
+    async def test_an_upload_sending_again_is_not_finishing(self) -> None:
+        # The last chunk went out but the call failed: what is sent again is
+        # TRANSFERRING, and the count holds at the total.
+        assert direct is not None
+        meter = TransferMeter()
+        phases: list[Any] = []
+        calls = 0
+
+        async def upload(messages: Any, *, metadata: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            async for _ in messages:
+                pass
+            phases.append(meter.progress)
+            if calls == 1:
+                raise rpc_error(grpc.StatusCode.UNAVAILABLE)
+            if calls == 2:  # asked where to resume
+                return pb.UploadResponse(done=False, offset=1024)
+            return pb.UploadResponse(done=True, path=b"/dst/src")
+
+        connection = mock.Mock()
+        connection.sandbox.Upload = upload
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root, "src")
+            source.mkdir()
+            (source / "file").write_bytes(b"x" * 5000)
+            async def backoff(delay: float) -> None:
+                # During the retry's wait, it is no longer FINISHING.
+                waiting.append(meter.progress.phase)
+
+            waiting: list[Any] = []
+            with mock.patch.object(direct.asyncio, "sleep", side_effect=backoff):
+                await transfer_channel(connection).upload(UploadRequest(source, "/dst", meter=meter))
+        self.assertEqual(waiting, [TransferPhase.TRANSFERRING])
+        total = phases[0].bytes_total
+        self.assertEqual(phases, [
+            TransferProgress(TransferPhase.FINISHING, total, total),
+            TransferProgress(TransferPhase.TRANSFERRING, total, total),
+            TransferProgress(TransferPhase.FINISHING, total, total),
+        ])
+
+    async def test_a_restarted_download_counts_from_nothing(self) -> None:
+        assert direct is not None
+
+        def chunk(offset: int, data: bytes, eof: bool, size: int) -> Any:
+            return pb.TransferChunk(offset=offset, data=data, eof=eof, size=size)
+
+        class Aborting(FakeDownload):
+            async def _iterate(self) -> Any:
+                for item in self._chunks:
+                    yield item
+                raise rpc_error(grpc.StatusCode.ABORTED)
+
+        meter = TransferMeter()
+        connection = mock.Mock()
+        connection.sandbox.Download = mock.Mock(side_effect=[
+            Aborting([chunk(0, b"abcdef", False, 8)]),
+            FakeDownload([chunk(0, b"abc", False, 3), chunk(3, b"", True, 3)]),
+        ])
+        spool = io.BytesIO()
+        channel = transfer_channel(connection)
+        channel._recover = mock.AsyncMock()  # type: ignore[method-assign]
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+            await channel._receive("/src", False, spool, "download", meter)
+        self.assertEqual(spool.getvalue(), b"abc")
+        self.assertEqual(meter.progress, TransferProgress(TransferPhase.TRANSFERRING, 3, 3))
+
+
+if __name__ == "__main__":
+    unittest.main()
