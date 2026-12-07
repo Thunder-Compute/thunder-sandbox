@@ -624,8 +624,14 @@ class TransferProgressTest(unittest.IsolatedAsyncioTestCase):
             source = Path(root, "src")
             source.mkdir()
             (source / "file").write_bytes(b"x" * 5000)
-            with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()):
+            async def backoff(delay: float) -> None:
+                # During the retry's wait, it is no longer FINISHING.
+                waiting.append(meter.progress.phase)
+
+            waiting: list[Any] = []
+            with mock.patch.object(direct.asyncio, "sleep", side_effect=backoff):
                 await transfer_channel(connection).upload(UploadRequest(source, "/dst", meter=meter))
+        self.assertEqual(waiting, [TransferPhase.TRANSFERRING])
         total = phases[0].bytes_total
         self.assertEqual(phases, [
             TransferProgress(TransferPhase.FINISHING, total, total),

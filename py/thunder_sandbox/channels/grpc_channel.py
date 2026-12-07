@@ -731,9 +731,10 @@ class GRPCChannel(ExecutionChannel):
                         )
                         reply = await connection.sandbox.Upload(messages, metadata=metadata)
                 except (grpc.aio.AioRpcError, _GatewayUnavailable) as exc:
+                    # Before the retry's wait: bytes are to be sent again.
+                    _resending(meter)
                     await retry.failed(exc)
                     offset = None
-                    _resending(meter)
                     continue
                 if reply.done:
                     return TransferResult(os.fsdecode(reply.path))
