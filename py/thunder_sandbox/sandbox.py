@@ -825,7 +825,8 @@ class Sandbox:
           Default: both kept. Stdin is never kept, so it can carry secrets.
           A sandbox created with SDK 1.0 or later keeps the newest 192 to
           256 MiB of each stream, on its own disk: reading further behind
-          skips what it no longer has, with a warning logged. A
+          skips what it no longer has, with a warning logged, and
+          ``Process.stdout.bytes_dropped`` (or ``stderr``) says how much. A
           long-running process whose output nobody reads is best started
           with neither kept.
         - ``retain``: keep the process's output after it has ended, until

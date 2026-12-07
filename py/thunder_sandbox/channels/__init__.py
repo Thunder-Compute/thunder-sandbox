@@ -2,6 +2,7 @@
 
 from .channel import (
     SUPPORTED,
+    DroppingStream,
     ExecHandle,
     ExecutionChannel,
     Fixed,
@@ -14,6 +15,7 @@ from .channel import (
 
 __all__ = [
     "SUPPORTED",
+    "DroppingStream",
     "ExecHandle",
     "ExecutionChannel",
     "Fixed",

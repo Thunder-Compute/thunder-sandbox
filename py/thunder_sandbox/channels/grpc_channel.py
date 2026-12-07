@@ -1616,6 +1616,8 @@ class _OutputStream:
         self._stream = stream
         self._offset = 0
         self._eof = False
+        # Output the sandbox removed before it was read (a DroppingStream).
+        self.bytes_dropped = 0
         # The open call holds its gateway connection between steps.
         self._connection: _Connection | None = None
         self._call: Any = None
@@ -1637,6 +1639,7 @@ class _OutputStream:
                             "%s of process %s: %d bytes were removed before they were read",
                             self._name, self._handle.exec_id, message.offset - self._offset,
                         )
+                        self.bytes_dropped += message.offset - self._offset
                         self._offset = message.offset
                     data = _from_offset(message.offset, message.data, self._offset, self._name)
                     self._eof = message.eof

@@ -31,6 +31,38 @@ class ReadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reader.read(), "x")
 
 
+class Dropping:
+    """Chunks with a gap, as a stream that skipped removed output does."""
+
+    def __init__(self) -> None:
+        self.bytes_dropped = 0
+        self._parts = iter([b"old", b"new"])
+
+    def __aiter__(self) -> Dropping:
+        return self
+
+    async def __anext__(self) -> bytes:
+        part = next(self._parts, None)
+        if part is None:
+            raise StopAsyncIteration
+        if part == b"new":
+            self.bytes_dropped += 1000
+        return part
+
+
+class DroppedTest(unittest.IsolatedAsyncioTestCase):
+    async def test_the_data_is_unchanged_and_the_gap_is_counted(self) -> None:
+        reader = StreamReader(Dropping(), text=False)
+        self.assertEqual(reader.bytes_dropped, 0)
+        self.assertEqual(await reader.read_async(), b"oldnew")
+        self.assertEqual(reader.bytes_dropped, 1000)
+
+    async def test_a_stream_that_never_skips_reports_none(self) -> None:
+        reader = StreamReader(chunks(b"x"), text=False)
+        await reader.read_async()
+        self.assertEqual(reader.bytes_dropped, 0)
+
+
 class StdinHandle:
     """Records what reaches the process; ``failures`` sends fail first."""
 
