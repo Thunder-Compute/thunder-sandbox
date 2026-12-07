@@ -37,9 +37,11 @@ class SpecParityTest(unittest.TestCase):
 
     def test_upload(self) -> None:
         self.check(thunder.Filesystem.upload, UploadRequest, PUBLIC_ONLY["upload"])
+        self.check(thunder.Filesystem.start_upload, UploadRequest, PUBLIC_ONLY["upload"])
 
     def test_download(self) -> None:
         self.check(thunder.Filesystem.download, DownloadRequest, PUBLIC_ONLY["download"])
+        self.check(thunder.Filesystem.start_download, DownloadRequest, PUBLIC_ONLY["download"])
 
     def test_create(self) -> None:
         parameters = inspect.signature(thunder.Sandbox.create).parameters
