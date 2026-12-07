@@ -10,8 +10,8 @@ from pathlib import Path
 
 class SandboxStatus(str, Enum):
     CREATED = "created"
-    # Created and holding its capacity while the image it was started on
-    # builds; it boots once the image is ready.
+    # Created and waiting for the image it was started on to build; it is
+    # queued for capacity and boots once the image is ready.
     BUILDING = "building"
     READY = "ready"
     FINISHED = "finished"

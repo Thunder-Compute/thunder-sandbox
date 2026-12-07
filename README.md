@@ -119,8 +119,9 @@ An `Image` is a recipe that Thunder builds or imports when a sandbox is created
 from it, and reuses for every later sandbox with the same recipe.
 
 `create` returns at once. While the image builds, the sandbox's status is
-`building`: it already counts against your sandbox limit and holds its
-capacity, and it boots once the image is ready. `wait_until_ready()` waits out
+`building`: it already counts against your sandbox limit, and once the image is
+ready it is queued for capacity and boots. A start that would not fit current
+capacity is refused unless it passes `queue=True`. `wait_until_ready()` waits out
 the build first and applies its `timeout_sec` to booting; a failed build fails
 the sandbox, with the build's error. Sandboxes started from the same recipe at
 once share one build, and a Dockerfile's build context is uploaded only when

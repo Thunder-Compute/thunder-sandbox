@@ -269,12 +269,14 @@ class Sandbox:
         Every sandbox boots its image as a VM, unless ``timing_sensitive``.
 
         - ``image``: an ``Image`` recipe. The sandbox starts at once and, with
-          status ``BUILDING``, counts against the sandbox limit and holds its
-          capacity while Thunder builds or imports the image for it, unless
-          the organization already has it; then it boots. Sandboxes started
-          from the same source share one build, and a Dockerfile's context is
-          uploaded only when Thunder doesn't have that exact context yet. A
-          failed build fails the sandbox. The image is listed in ``workspace``.
+          status ``BUILDING``, counts against the sandbox limit while Thunder
+          builds or imports the image for it, unless the organization already
+          has it; then it is queued for capacity and boots. A start that would
+          not fit Thunder's current capacity is refused, unless ``queue``.
+          Sandboxes started from the same source share one build, and a
+          Dockerfile's context is uploaded only when Thunder doesn't have that
+          exact context yet. A failed build fails the sandbox. The image is
+          listed in ``workspace``.
           Default: Thunder's base Ubuntu image. To boot as a VM, the image
           runs its own systemd as PID 1, so it must be Debian, Ubuntu,
           Fedora, CentOS Stream, Rocky Linux, AlmaLinux, Arch Linux or
@@ -312,7 +314,8 @@ class Sandbox:
           of as a VM, with physical GPUs passed through to it rather than
           virtualized, so GPU timing matches bare metal. Requires ``image``.
           Where Thunder doesn't offer it, the API refuses it.
-        - ``queue``: wait for capacity without a scheduling timeout.
+        - ``queue``: wait for capacity without a scheduling timeout. It also
+          starts a sandbox whose image must be built without a capacity check.
         - ``block_network``, ``outbound_cidr_allowlist``,
           ``outbound_domain_allowlist``: the outbound policy, exactly as
           ``network.update_policy`` takes it.
@@ -461,7 +464,7 @@ class Sandbox:
 
         A sandbox still building its image waits for the build first, which
         Thunder bounds and which fails the sandbox if it fails;
-        ``timeout_sec`` then applies to booting.
+        ``timeout_sec`` then applies to waiting for capacity and booting.
 
         A sandbox created from a snapshot (by this handle) first has its disk
         restored, which may take minutes: its wait gets that restore's budget
