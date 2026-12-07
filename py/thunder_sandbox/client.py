@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import AsyncGenerator, Mapping
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -31,7 +32,7 @@ from ._common.exceptions import (
     _WaitWindowElapsedError,
 )
 from ._common.timestamps import parse_time
-from ._common.types import MAIN_WORKSPACE_ID, GPUType, Pricing, Workspace
+from ._common.types import MAIN_WORKSPACE_ID, GPUType, Pricing, Workspace, workspace_scope
 from ._version import __version__
 from ._credentials import CredentialStore
 from ._sync import AsyncBridge, bridge, on_bridge
@@ -42,8 +43,8 @@ if TYPE_CHECKING:
 USER_AGENT = f"thunder-python-sdk/{__version__}"
 
 # The framework a client is used through, sent with every sandbox it creates
-# so Thunder can tell which frameworks and SDK versions are in use. Wrappers
-# (Harbor, compute-sdk, ...) pass their own name.
+# so Thunder can tell which frameworks and SDK versions are in use. A
+# wrapper passes its own name.
 DEFAULT_SOURCE = "sdk"
 # The API refuses a longer source.
 MAX_SOURCE_LENGTH = 64
@@ -66,6 +67,13 @@ IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 # retry_after: the caller decides whether it waits that long.
 BUSY_RETRY_DELAYS = (1.0, 2.0, 4.0)
 BUSY_RETRY_MAX_WAIT_SECONDS = 10.0
+
+# A snapshot is polled after 1 second, then twice as long each time, up to
+# this: every create waiting on one polls, against one rate limit for the
+# whole organization.
+IMAGE_POLL_MAX_DELAY_SECONDS = 5.0
+# How long polling a snapshot may keep failing before its error is raised.
+IMAGE_POLL_OUTAGE_SECONDS = 120.0
 
 _ERROR_CODES: dict[str, type[ThunderError]] = {
     "sandbox_capacity_unavailable": CapacityError,
@@ -122,18 +130,27 @@ def _api_error(
     return error_type(message, code=code, status=status, retry_after=retry_after)
 
 
+def _image_read_query(workspace_id: str) -> dict[str, object]:
+    """The query that reads an image: its workspace, without which an image
+    only a private workspace lists is not found while it builds; and the
+    SDK's version, as a build sends it, so the image reads READY only once
+    its configuration (ENTRYPOINT, CMD, WORKDIR) is recorded."""
+    return {**workspace_scope(workspace_id), "sdkVersion": __version__}
+
+
 def _idempotent(method: str, path: str) -> bool:
     """Whether sending this request twice has the same effect as once.
 
-    Besides the idempotent methods: minting an SSH certificate only issues
-    another one, stopping a stopped sandbox does nothing, and a network-policy
-    update replaces the complete policy. Starting a sandbox is not.
+    Besides the idempotent methods: minting an SSH certificate or a gateway
+    token only issues another one, stopping a stopped sandbox does nothing,
+    and a network-policy update replaces the complete policy. Starting a
+    sandbox is not.
     """
     method = method.upper()
     if method in IDEMPOTENT_METHODS:
         return True
     if method == "POST":
-        return path == "/sandboxes/ssh-certificate" or (
+        return path in ("/sandboxes/ssh-certificate", "/sandbox-gateway/token") or (
             path.startswith("/sandboxes/") and path.endswith("/stop")
         )
     if method == "PATCH":
@@ -192,13 +209,13 @@ class Client:
             raise InvalidRequestError(
                 f"source must be a non-empty string of at most {MAX_SOURCE_LENGTH} characters"
             )
-        self.source = source
-        self.config = config or ClientConfig.from_cli()
-        if not self.config.api_token:
+        self._source = source
+        self._config = config or ClientConfig.from_cli()
+        if not self._config.api_token:
             raise AuthenticationError("no authentication token found; run 'tnr login'")
         self._session: aiohttp.ClientSession | None = None
         self._credential_lock = asyncio.Lock()
-        self._credentials = CredentialStore(self.config.paths, lock=self._credential_lock)
+        self._credentials = CredentialStore(self._config.paths, lock=self._credential_lock)
         self._workspace_credentials = {MAIN_WORKSPACE_ID: self._credentials}
         self._workspace_ids: dict[str, str] = {}
         self._workspace_ids_at = 0.0
@@ -228,12 +245,12 @@ class Client:
             current = _shared.current()
             if current is None:
                 return _shared.install(cls(config, source=source))
-            if current.source != source:
+            if current._source != source:
                 raise ConflictError(
-                    f"the shared client already exists with source {current.source!r}, "
+                    f"the shared client already exists with source {current._source!r}, "
                     f"not {source!r}; close it first to replace it"
                 )
-            if (current.config.api_url, current.config.api_token) != (config.api_url, config.api_token):
+            if (current._config.api_url, current._config.api_token) != (config.api_url, config.api_token):
                 raise ConflictError(
                     "the shared client already exists with other credentials or another "
                     "API URL; close it first to replace it"
@@ -255,7 +272,7 @@ class Client:
     def _start_attribution(self) -> dict[str, str]:
         """The fields every sandbox start request carries: this SDK's version
         and the client's ``source``."""
-        return {"sdkVersion": __version__, "source": self.source}
+        return {"sdkVersion": __version__, "source": self._source}
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._closed:
@@ -316,7 +333,7 @@ class Client:
         renewed_token = False
         while True:
             # _send puts this token in the header before it first awaits.
-            sent_with = self.config.api_token
+            sent_with = self._config.api_token
             try:
                 payload = await self._send(method, path, body, query, attempt_timeout)
                 break
@@ -325,7 +342,7 @@ class Client:
                 # it again with the CLI's renewed token is safe for any method.
                 # A concurrent request may already have read the renewed token.
                 if exc.status != 401 or renewed_token or not (
-                    self.config.api_token != sent_with or self.config.reload_cli_token()
+                    self._config.api_token != sent_with or self._config.reload_cli_token()
                 ):
                     raise
                 renewed_token = True
@@ -382,7 +399,7 @@ class Client:
     ) -> bytes:
         """Send one attempt and return the response body, raising API errors."""
         session = self._get_session()
-        url = f"{self.config.api_url}/v1{path}"
+        url = f"{self._config.api_url}/v1{path}"
         params = (
             {key: str(value) for key, value in query.items() if value not in (None, "")}
             if query
@@ -394,7 +411,7 @@ class Client:
         options = (
             {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout is not None else {}
         )
-        headers = {"Authorization": f"Bearer {self.config.api_token}"}
+        headers = {"Authorization": f"Bearer {self._config.api_token}"}
         async with session.request(
             method, url, json=body, params=params, headers=headers, **options
         ) as response:
@@ -469,7 +486,7 @@ class Client:
         store = self._workspace_credentials.get(workspace_id)
         if store is None:
             store = CredentialStore(
-                self.config.paths, workspace_id=workspace_id, lock=self._credential_lock
+                self._config.paths, workspace_id=workspace_id, lock=self._credential_lock
             )
             self._workspace_credentials[workspace_id] = store
         return store
@@ -544,7 +561,7 @@ class Client:
         context = await asyncio.to_thread(
             _create_canonical_build_context,
             image._context_directory,
-            self.config.paths.image_build_contexts,
+            self._config.paths.image_build_contexts,
         )
         dockerfile: dict[str, object] = {
             "recipe_hash": context.recipe_hash,
@@ -625,6 +642,55 @@ class Client:
                     )
                 await asyncio.sleep(delay)
                 delay = min(30.0, delay * 2.0)
+
+    async def _resolve_snapshot(self, snapshot_id: str, workspace_id: str) -> str:
+        """Wait for snapshot ``snapshot_id`` to be taken, for a sandbox start
+        that restores it, and return its image ID. A snapshot is an image
+        already: its ID reads as one, BUILDING while the snapshot is taken.
+        Whether it restores as the sandbox asks is the API's to decide, at
+        create."""
+        query = _image_read_query(workspace_id)
+        response = await self._request(
+            "GET", f"/sandbox-images/{quote(snapshot_id, safe='')}", query=query
+        )
+        delay = 1.0
+        retry_after = 0.0
+        failing_since: float | None = None
+        while True:
+            state = response.get("state")
+            image_id = response.get("id")
+            if not isinstance(image_id, str) or not image_id:
+                raise ConnectionError("Thunder returned an invalid sandbox image ID")
+            if state == "READY":
+                return image_id
+            if state == "FAILED":
+                code = response.get("failure_code")
+                detail = response.get("failure") or "the snapshot failed"
+                prefix = f"[{code}] " if code else ""
+                raise SandboxFailedError(
+                    prefix + str(detail), code=str(code) if code else None
+                )
+            if state != "BUILDING":
+                raise ConnectionError(f"Thunder returned an unknown image state: {state!r}")
+            await asyncio.sleep(max(delay, retry_after))
+            delay = min(IMAGE_POLL_MAX_DELAY_SECONDS, delay * 2)
+            try:
+                response = await self._request(
+                    "GET",
+                    f"/sandbox-images/{quote(image_id, safe='')}",
+                    query=query,
+                )
+            except (ConnectionError, RetryableError) as exc:
+                # Asked again later: the snapshot is taken whether or not
+                # anyone asks. Every create waiting on one polls, against one
+                # organization-wide limit, so a 429 is expected here.
+                now = time.monotonic()
+                failing_since = now if failing_since is None else failing_since
+                if now - failing_since >= IMAGE_POLL_OUTAGE_SECONDS:
+                    raise
+                retry_after = exc.retry_after or 0.0
+                continue
+            failing_since, retry_after = None, 0.0
 
     @on_bridge
     async def close_async(self) -> None:

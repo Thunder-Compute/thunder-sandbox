@@ -16,9 +16,10 @@ requires-python = ">=3.10"
 dependencies = [
     "aiohttp>=3.9",
     "asyncssh>=2.21.1",
-    # The gRPC channel, which VM sandboxes use. Its generated code needs at
-    # least these versions; it is generated with an old protoc on purpose, so
-    # the SDK installs beside packages that pin protobuf 5 or 6.
+    # The gRPC channel, which sandboxes created with SDK 1.0 or later use. Its
+    # generated code needs at least these versions; it is generated with an old
+    # protoc on purpose, so the SDK installs beside packages that pin protobuf
+    # 5 or 6.
     "grpcio>=1.66.2",
     "protobuf>=5.27.2",
 ]

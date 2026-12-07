@@ -38,6 +38,7 @@ class ContextTestCase(unittest.TestCase):
 
 
 class ModeTest(ContextTestCase):
+    @unittest.skipUnless(os.name == "posix", "needs POSIX permission bits")
     def test_a_file_keeps_whether_it_is_executable(self) -> None:
         script = self.root / "entrypoint.sh"
         script.write_text("#!/bin/sh\n")
@@ -50,6 +51,7 @@ class ModeTest(ContextTestCase):
         self.assertEqual(members["data.txt"].mode, 0o644)
         self.assertEqual(members["Dockerfile"].mode, 0o644)
 
+    @unittest.skipUnless(os.name == "posix", "needs POSIX permission bits")
     def test_the_archive_is_the_same_whatever_the_other_permission_bits(self) -> None:
         script = self.root / "run.sh"
         script.write_text("#!/bin/sh\n")

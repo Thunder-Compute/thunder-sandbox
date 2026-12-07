@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from thunder_sandbox import client as client_module
@@ -14,11 +15,12 @@ from thunder_sandbox._common.config import ClientConfig, ThunderPaths
 from thunder_sandbox._common.exceptions import (
     AccountError,
     AuthenticationError,
+    ConnectionError,
     RateLimitError,
     ServiceUnavailableError,
     ThunderError,
 )
-from thunder_sandbox.client import Client, _api_error
+from thunder_sandbox.client import Client, _api_error, _idempotent
 
 
 def busy(status: int = 503, retry_after: float | None = None) -> ThunderError:
@@ -105,6 +107,53 @@ class BusyRetryTest(ClientTestCase):
         self.sleep.assert_not_awaited()
 
 
+def image(state: str, **fields: Any) -> dict[str, Any]:
+    return {"id": "img", "state": state, **fields}
+
+
+READY = image("READY")
+
+
+class ResolveSnapshotTest(ClientTestCase):
+    async def wait(self, *answers: object) -> Any:
+        self.client._request = mock.AsyncMock(side_effect=[image("BUILDING"), *answers])  # type: ignore[method-assign]
+        return await self.client._resolve_snapshot("img", "main")
+
+    async def test_a_poll_sends_the_sdk_version(self) -> None:
+        # So the snapshot reads READY only once its configuration is recorded.
+        await self.wait(READY)
+        query = self.client._request.await_args.kwargs["query"]  # type: ignore[attr-defined]
+        self.assertEqual(query.get("sdkVersion"), client_module.__version__)
+
+    async def test_polls_slow_down_to_five_seconds(self) -> None:
+        await self.wait(*[image("BUILDING")] * 5, READY)
+        self.assertEqual(self.slept(), [1.0, 2.0, 4.0, 5.0, 5.0, 5.0])
+
+    async def test_a_rate_limited_poll_asks_again_later(self) -> None:
+        # Every create waiting on a snapshot polls against one limit.
+        image_id = await self.wait(
+            RateLimitError("slow down", status=429, retry_after=7.0),
+            ConnectionError("reset"),
+            READY,
+        )
+        self.assertEqual(image_id, "img")
+        self.assertEqual(self.slept(), [1.0, 7.0, 4.0])
+
+    async def test_polls_that_keep_failing_give_up(self) -> None:
+        clock = iter(range(0, 1000, 30))
+        with mock.patch.object(client_module.time, "monotonic", side_effect=lambda: float(next(clock))):
+            with self.assertRaises(RateLimitError):
+                await self.wait(*[RateLimitError("slow down", status=429)] * 10)
+
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdempotentTest(unittest.TestCase):
+    def test_minting_credentials_can_be_sent_again(self) -> None:
+        for path in ("/sandboxes/ssh-certificate", "/sandbox-gateway/token"):
+            with self.subTest(path=path):
+                self.assertTrue(_idempotent("POST", path))
+        self.assertFalse(_idempotent("POST", "/sandboxes"))

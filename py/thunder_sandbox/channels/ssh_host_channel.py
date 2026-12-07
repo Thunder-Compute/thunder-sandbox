@@ -1,4 +1,4 @@
-"""The channel of a sandbox with no image. Deprecated.
+"""The channel of a sandbox from before SDK 1.0 with no image. Deprecated.
 
 No new image-less sandboxes are created; this keeps existing ones working.
 """
@@ -17,20 +17,20 @@ from .spec import (
     ExecRequest,
 )
 
-_SSH_USER_ONLY = "a sandbox without an image runs commands as its SSH user"
+_SSH_USER_ONLY = "a sandbox without an image runs commands as its default user"
 
 
 class SSHHostChannel(_SSHChannelBase):
-    """Commands and files of a sandbox with no image, on its guest VM. Deprecated.
+    """Commands and files of a sandbox from before SDK 1.0 with no image, on its
+    VM. Deprecated.
 
     Fixed behaviour beyond the support table:
 
-    - Commands run on the guest VM as the SSH user (``ubuntu``), in its home
+    - Commands run on the VM as the SSH user (``ubuntu``), in its home
       directory unless ``workdir`` is given, with the SSH login's environment.
       No other user can be chosen.
-    - Requests take absolute paths. ``absolute`` resolves a relative one from
-      the SSH user's home, as these sandboxes always have, for the public
-      layer to apply before it builds a request.
+    - ``absolute`` resolves a relative path from the SSH user's home, as
+      these sandboxes always have.
     - They run with umask 0o022, set explicitly, durable or not. (Through
       thunder-sandbox 0.9.0 they got the login's, 0o002 for ``ubuntu``.)
     - Terminating behaves as on the other SSH channels; there is no deadline.
@@ -42,8 +42,9 @@ class SSHHostChannel(_SSHChannelBase):
     """
 
     name = "ssh-host"
+    kind = "a sandbox without an image"
     _home: str | None = None
-    OWNER = "uploads are owned by the SSH user"
+    OWNER = "uploads are owned by the default user"
     exec_support: ClassVar = {
         "workdir": SUPPORTED,
         "env": SUPPORTED,
@@ -87,9 +88,8 @@ class SSHHostChannel(_SSHChannelBase):
         return self._home
 
     async def absolute(self, path: str) -> str:
-        """``path`` made absolute as on image-less sandboxes through 0.9.0:
-        a relative path resolves from the SSH user's home. For the public
-        layer, before it builds a request: requests take absolute paths."""
+        """``path`` made absolute: a relative one starts from the SSH user's
+        home."""
         if path.startswith("/"):
             return path
         return posixpath.join(await self.home(), path)

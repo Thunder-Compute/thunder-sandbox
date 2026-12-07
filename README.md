@@ -163,7 +163,9 @@ for line in command.stdout:          # follows it, as docker logs -f does
 
 `RestartPolicy.NO` (the default) runs the command at most once, `TO_EXIT` runs
 it again after an interruption until it exits on its own, and `ALWAYS` runs it
-again after every exit. The sandbox stays up whatever the command does.
+again after every exit. The sandbox stays up whatever the command does. Under
+`ALWAYS` the command never ends, so `command.wait()` and `command.stdout.read()`
+don't return; follow its output line by line, as above.
 
 ## Running commands
 
@@ -206,14 +208,76 @@ does: a path that is an existing directory receives the source inside it, and
 missing parent directories are created.
 
 ```python
-sandbox.filesystem.upload("./data", "/data")
-sandbox.filesystem.upload("./src/.", "/app")             # the contents only
-sandbox.filesystem.download("/app/results", "./results")
+sandbox.filesystem.upload("./data", "/data").wait()
+sandbox.filesystem.upload("./src/.", "/app").wait()      # the contents only
+sandbox.filesystem.download("/app/results", "./results").wait()
 ```
 
-Relative sandbox paths start from `/`, and `~` isn't expanded. Uploads belong to
-root unless `user` and `group` say otherwise. Nothing changes at the
+`upload` and `download` return a `Transfer` as soon as the copy has started:
+`wait()` (or `await wait_async()`) waits for it to finish and returns where it
+was put, raising if it failed. A bad argument raises from `upload` or
+`download` itself. Meanwhile `progress` says how far it has got, without
+asking the sandbox:
+
+```python
+transfer = sandbox.filesystem.upload("./dataset", "/data")
+while transfer.progress.phase not in (thunder.TransferPhase.DONE, thunder.TransferPhase.FAILED):
+    p = transfer.progress                # phase, bytes_done, bytes_total
+    print(p.phase.value, p.bytes_done, p.bytes_total)
+    time.sleep(1)
+transfer.wait()
+```
+
+`bytes_total` is None until it is known: an upload knows it once the source is
+packed, and a download learns it partway through. The counts include a little
+packing overhead. They never go backwards when a lost connection is resumed,
+but start over if the sandbox has to begin a download again. Sandboxes created
+before SDK 1.0 report only the phase. A transfer runs to the end whether or not
+anyone waits for it; `wait(timeout_sec=...)` limits only the wait, while `upload`'s and
+`download`'s own `timeout_sec` bounds the transfer.
+
+Relative sandbox paths, here and in `exec`'s `workdir`, start from `/` (on a
+sandbox created without an image before SDK 1.0, from the default user's home),
+and `~` isn't expanded. Uploads belong to root unless `user` and `group` say
+otherwise. Nothing changes at the
 destination until the whole transfer has arrived.
+
+### Snapshots
+
+`sandbox.filesystem.snapshot()` snapshots a ready sandbox's filesystem while it
+runs, and returns the snapshot's ID at once. New sandboxes start from it as from
+any image:
+
+```python
+snapshot_id = sandbox.filesystem.snapshot(name="after-setup")
+
+restored = thunder.Sandbox.create(image=thunder.Image.from_snapshot(snapshot_id))
+restored.wait_until_ready()
+```
+
+A snapshot keeps every file the sandbox changed, the image it runs and its
+image command (entrypoint, cmd and workdir), but not memory or processes: a
+sandbox started from it boots afresh and runs that command again. Files being
+written while it is taken may be caught part-way. The filesystem is captured a
+few seconds after `snapshot()` returns, so writes made right after it may or
+may not be included; once `Snapshot.wait_until_ready()` returns, later writes
+are not. `create` waits for the snapshot to be taken, as for an image build, and
+`wait_until_ready` allows the restore extra time on top of its timeout. A
+restored sandbox gets at least the snapshotted sandbox's storage.
+
+`thunder.Snapshot` follows one:
+
+```python
+snapshot = thunder.Snapshot.from_id(snapshot_id)
+snapshot.wait_until_ready()        # raises SnapshotFailedError if it failed
+print(snapshot.status, snapshot.storage_gib)
+snapshot.delete()
+
+for snapshot in thunder.Snapshot.list():
+    print(snapshot.id, snapshot.name, snapshot.status)
+```
+
+The API refuses a snapshot or a restore it doesn't support.
 
 ## Network
 
@@ -251,8 +315,8 @@ with sandbox.network.connect(8080) as tunnel:
 
 The connection rides out network failures between your machine and the
 sandbox for up to about four and a half minutes, delivering every byte once
-and in order; after that, reads and writes raise `ConnectionError`. Only
-sandboxes that boot their image as a VM support it.
+and in order; after that, reads and writes raise `ConnectionError`. Sandboxes
+created before SDK 1.0 don't support it and raise `UnsupportedFeatureError`.
 
 ## Workspaces
 
@@ -299,6 +363,8 @@ Every error is a `thunder.ThunderError` with the API's `code`, the HTTP
 | `CapacityError` | No capacity for these resources now (`queue=True` waits instead) |
 | `RateLimitError`, `ServiceUnavailableError` | Thunder is busy; the SDK retries briefly where that is safe, then raises |
 | `SandboxFailedError`, `SandboxTimeoutError` | A sandbox or process failed, or a wait ran out |
+| `SnapshotFailedError` | A snapshot failed and can't be used |
+| `UnsupportedFeatureError` | The sandbox can't do this, such as a tunnel to one created before SDK 1.0 |
 
 ## Development
 

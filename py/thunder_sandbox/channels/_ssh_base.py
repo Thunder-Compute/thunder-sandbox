@@ -1,16 +1,15 @@
 """What the execution channels that reach a sandbox over SSH share.
 
-Each kind of sandbox reached this way has its own channel:
+They serve only sandboxes created before SDK 1.0, each kind with its own
+channel; every sandbox created with SDK 1.0 or later uses the gRPC channel.
 
 - ``SSHChannel`` (``ssh_channel``): a timing-sensitive sandbox, its image as a
   gVisor container. The SDK logs in as root and runs commands directly in it.
-  (VM-root sandboxes, which boot their image as the whole VM, use only the
-  gRPC channel.)
-- ``SSHDockerChannel`` (``ssh_docker_channel``): a container sandbox. Commands
-  and files go through ``docker exec`` and ``docker cp`` into the
-  ``thunder-sandbox`` container.
-- ``SSHHostChannel`` (``ssh_host_channel``): a sandbox with no image, which is
-  deprecated. Commands run on the guest as the SSH user.
+- ``SSHDockerChannel`` (``ssh_docker_channel``): a sandbox with an image, which
+  runs as a container in its VM. Commands and files go through
+  ``docker exec`` into the ``thunder-sandbox`` container.
+- ``SSHHostChannel`` (``ssh_host_channel``): a sandbox with no image. Commands
+  run on its VM as the SSH user.
 
 All three are deprecated in favour of the gRPC channel. They keep the
 behaviour of thunder-sandbox 0.9.0, with three exceptions:
@@ -30,8 +29,8 @@ limit, and get ``/dev/null`` as stdin: ``stdin=True`` is unsupported.
 
 They share one transport: a single SSH connection, reused and reopened after
 a loss, carrying at most ``SESSION_SLOTS`` sessions at a time. A command
-without a PTY runs as a durable job whose state lives in files on the guest,
-so it outlives the connection that started it.
+without a PTY runs as a durable job whose state lives in files in the
+sandbox, so it outlives the connection that started it.
 """
 
 from __future__ import annotations
@@ -63,7 +62,7 @@ from .._common.exceptions import (
     UnsupportedFeatureError,
 )
 from .. import _credentials as credentials
-from .._common.types import SandboxInfo, SSHConnection
+from .._common.types import SandboxInfo, TransferPhase, _SSHEndpoint
 from ._jobs import (
     JobSpec,
     JobState,
@@ -145,12 +144,12 @@ SESSION_SLOTS = 9
 MAX_PTY_PROCESSES = SESSION_SLOTS - 1
 
 STDIN_UNSUPPORTED = Unsupported(
-    "a process without a PTY gets /dev/null as stdin on the SSH channels; use "
+    "a process without a PTY gets /dev/null as stdin on this sandbox; use "
     "pty=True, or pass input as files, arguments or environment variables"
 )
 
 TIMEOUT_UNSUPPORTED = Unsupported(
-    "the SSH channels enforce no deadline in the sandbox; bound a wait with "
+    "this sandbox enforces no deadline; bound a wait with "
     "Process.wait(timeout_sec=...) and end the process with terminate()"
 )
 
@@ -229,10 +228,10 @@ class _SSHChannelBase(ExecutionChannel):
 
     # ------------------------------------------------------------ connection
 
-    def _ssh(self) -> SSHConnection:
-        ssh = self._info().ssh
+    def _ssh(self) -> _SSHEndpoint:
+        ssh = self._info()._ssh
         if ssh is None:
-            raise SandboxFailedError("sandbox SSH connection details are not available")
+            raise SandboxFailedError("the sandbox's connection details are not available")
         return ssh
 
     async def _open_connection(self) -> asyncssh.SSHClientConnection:
@@ -249,7 +248,7 @@ class _SSHChannelBase(ExecutionChannel):
             connection = await self._open(ssh, credential, known_hosts)
         except (asyncssh.PermissionDenied, asyncssh.ChannelOpenError) as exc:
             if isinstance(exc, asyncssh.ChannelOpenError) and (
-                ssh.proxy_jump is None or exc.code != asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED
+                ssh.jump is None or exc.code != asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED
             ):
                 raise
             # A cached certificate can authenticate and still be refused, by a
@@ -267,8 +266,8 @@ class _SSHChannelBase(ExecutionChannel):
 
     async def _open(
         self,
-        ssh: SSHConnection,
-        credential: credentials.SSHCredential,
+        ssh: _SSHEndpoint,
+        credential: credentials.Credential,
         known_hosts: object,
     ) -> asyncssh.SSHClientConnection:
         options = dict(
@@ -281,8 +280,8 @@ class _SSHChannelBase(ExecutionChannel):
             keepalive_count_max=SSH_KEEPALIVE_COUNT_MAX,
         )
         jump = None
-        if ssh.proxy_jump is not None:
-            proxy = ssh.proxy_jump
+        if ssh.jump is not None:
+            proxy = ssh.jump
             pinned = asyncssh.import_public_key(proxy.host_key)
             jump = await asyncssh.connect(
                 proxy.host, proxy.port, username=proxy.user,
@@ -310,7 +309,7 @@ class _SSHChannelBase(ExecutionChannel):
                 name=f"sandbox {self._sandbox_id} SSH connection"
             )
         except (OSError, asyncssh.Error) as exc:
-            raise ConnectionError(f"could not connect to sandbox over SSH: {exc}") from exc
+            raise ConnectionError(f"could not connect to the sandbox: {exc}") from exc
 
     async def _session(
         self,
@@ -364,7 +363,7 @@ class _SSHChannelBase(ExecutionChannel):
         # A PTY process holds its session, and so its slot, for its whole life.
         if self._pty_processes >= MAX_PTY_PROCESSES:
             raise UnsupportedFeatureError(
-                f"the {self.name} channel runs at most {MAX_PTY_PROCESSES} PTY processes "
+                f"{self.kind} runs at most {MAX_PTY_PROCESSES} PTY processes "
                 "at once per sandbox handle; wait for one to end, or use another handle"
             )
         self._pty_processes += 1  # reserved before any await, so none can overshoot
@@ -387,7 +386,7 @@ class _SSHChannelBase(ExecutionChannel):
                 # the processes and transfers already on it.
                 if connection.is_closed() or not _session_failure(exc):
                     await self._manager.discard(connection)
-                raise ConnectionError(f"could not open a sandbox SSH session: {exc}") from exc
+                raise ConnectionError(f"could not open a session in the sandbox: {exc}") from exc
         except BaseException:
             self._slots.release()
             self._pty_processes -= 1
@@ -585,6 +584,9 @@ class _SSHChannelBase(ExecutionChannel):
             raise SandboxTimeoutError(f"{name} did not finish within {timeout_sec:g} seconds") from exc
 
     async def _upload(self, request: UploadRequest) -> TransferResult:
+        # These channels report only the phase: no byte counts.
+        if request.meter is not None:
+            request.meter.phase(TransferPhase.TRANSFERRING)
         return await self._within(
             self._upload_now(request),
             request.options.timeout_sec,
@@ -600,8 +602,8 @@ class _SSHChannelBase(ExecutionChannel):
     _unpacks_without_directory_times: ClassVar[bool] = False
 
     def _unpack_command(self, stage: str) -> str:
-        """Unpacks a tar stream from stdin into ``stage``: as root, files keep
-        the archive's owner (0:0) and their whole mode."""
+        """Unpacks a tar stream from stdin into ``stage``, as the SSH user: as
+        root, files keep the archive's owner (0:0) and their whole mode."""
         return shlex.join(("tar", "-x", "-p", "-f", "-", "-C", stage))
 
     async def _remove_stage(self, stage: str) -> None:
@@ -662,14 +664,12 @@ class _SSHChannelBase(ExecutionChannel):
                 await self._remove_stage(staged["stage"])
         return TransferResult(staged["target"])
 
-    async def _cleanup_remote_paths(self, *paths: str, privileged: bool = False) -> None:
+    async def _cleanup_remote_paths(self, *paths: str) -> None:
         deadline = time.monotonic() + TRANSFER_CLEANUP_GRACE_SECONDS
         expires = self._deadline()
         if expires is not None:
             deadline = min(deadline, expires)
         command = "rm -rf -- " + " ".join(shlex.quote(path) for path in paths)
-        if privileged:
-            command = "sudo --non-interactive " + command
         with suppress(Exception):
             await self._run(
                 command,
@@ -678,6 +678,8 @@ class _SSHChannelBase(ExecutionChannel):
             )
 
     async def _download(self, request: DownloadRequest) -> TransferResult:
+        if request.meter is not None:
+            request.meter.phase(TransferPhase.TRANSFERRING)
         return await self._within(
             self._download_now(request),
             request.options.timeout_sec,
@@ -731,15 +733,15 @@ class _SSHChannelBase(ExecutionChannel):
     # ------------------------------------------------------------ network
 
     async def after_network_policy_change(self) -> None:
-        # The guest VM's resolver may still hold answers from before the
+        # The sandbox's resolver may still hold answers from before the
         # policy; flush it so new lookups see the new policy.
-        await self._flush_guest_dns()
+        await self._flush_dns()
 
-    async def _flush_guest_dns(self) -> None:
+    async def _flush_dns(self) -> None:
         # Best effort: a resolver without resolvectl keeps its cache.
         await self._run(
             "sudo --non-interactive resolvectl flush-caches",
-            name=f"sandbox {self._sandbox_id} VM DNS cache flush",
+            name=f"sandbox {self._sandbox_id} DNS cache flush",
             check=False,
         )
 
@@ -750,8 +752,8 @@ class _SSHChannelBase(ExecutionChannel):
 class _JobHandle(ExecHandle):
     """A process launched as a durable job: it outlives the connection that started it.
 
-    Its status and output live in files on the VM, so every read is a short
-    command that reconnects and resends after a loss.
+    Its status and output live in files in the sandbox, so every read is a
+    short command that reconnects and resends after a loss.
     """
 
     def __init__(self, channel: "_SSHChannelBase", spec: JobSpec, status: JobStatus) -> None:
@@ -1015,7 +1017,7 @@ class _AttachedHandle(ExecHandle):
                 raise drain.error
         status = self._status()
         if status.state is not ExecState.ENDED:
-            raise ConnectionError("sandbox SSH process ended without reporting an exit status")
+            raise ConnectionError("a process in the sandbox ended without reporting an exit status")
         return status
 
     def stdout(self) -> AsyncIterator[bytes]:
@@ -1075,7 +1077,7 @@ class _AttachedHandle(ExecHandle):
             raise _attached_error(exc) from exc
         status = self._status()
         if status.state is not ExecState.ENDED:
-            raise ConnectionError("sandbox SSH process ended without reporting an exit status")
+            raise ConnectionError("a process in the sandbox ended without reporting an exit status")
         return status
 
     async def cleanup(self) -> None:
@@ -1148,7 +1150,7 @@ def _no_stdin() -> io.UnsupportedOperation:
 
 def _attached_error(error: BaseException) -> ConnectionError:
     return ConnectionError(
-        "attached SSH process connection was lost; its remote state is unknown. "
+        "the connection of a process with a PTY was lost; its state is unknown. "
         "Use pty=False for reconnectable unattended commands"
         + (f": {error}" if str(error) else "")
     )

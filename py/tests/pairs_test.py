@@ -17,7 +17,7 @@ from thunder_sandbox.process import StreamReader, StreamWriter, _ProcessBase
 CLASSES = (
     thunder.Client, thunder.Sandbox, thunder.Filesystem, thunder.Network,
     _ProcessBase, thunder.Process, thunder.ImageCommand, StreamReader, StreamWriter,
-    thunder.Tunnel,
+    thunder.Tunnel, thunder.Snapshot,
 )
 
 
@@ -63,7 +63,7 @@ class PairParityTest(unittest.TestCase):
 
     def test_every_blocking_io_method_has_an_async_twin(self) -> None:
         # Plain methods that do no I/O, and so have no _async form.
-        local = {"from_cli", "default", "write", "write_eof"}
+        local = {"from_cli", "default", "write", "write_eof", "from_id"}
         for cls in CLASSES:
             methods = public_methods(cls)
             for name in methods:
@@ -138,6 +138,10 @@ class WiringTest(unittest.TestCase):
                 name: mock.AsyncMock(side_effect=Reached)
                 for name in ("exec", "attach", "upload", "download")
             },
+            # A transfer is checked before it starts, which reaches the channel.
+            check_upload=mock.Mock(side_effect=Reached),
+            check_download=mock.Mock(side_effect=Reached),
+            absolute=mock.AsyncMock(side_effect=lambda path: path),
         )
         sandbox._get_channel = mock.AsyncMock(return_value=channel)  # type: ignore[method-assign]
         process: thunder.Process[str] = thunder.Process(reaching_handle(), text=True)

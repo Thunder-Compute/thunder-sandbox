@@ -24,7 +24,10 @@ Three things make a call:
   A sandbox that has ended, or doesn't exist, fails a call at once.
 - **Retries.** A transport failure (``UNAVAILABLE``, ``DEADLINE_EXCEEDED``,
   ``RESOURCE_EXHAUSTED``) is retried with backoff until ``RETRY_GRACE_SEC``
-  has passed without progress. Streams resume at their offset; an upload asks
+  has passed without progress, and so is Thunder's API being unreachable or
+  unavailable, or the sandbox briefly not ready, while a call gets its access
+  token or a gateway. A token due for renewal is used until it expires if a
+  new one can't be had yet. Streams resume at their offset; an upload asks
   the sandbox how much it has.
 
 A tunnel (``open_tunnel``, behind ``sandbox.network.connect``) is one TCP
@@ -34,9 +37,9 @@ sandbox hasn't acknowledged and resends it on the next call, and a broken
 call is attached again, under the tunnel's ID, for up to
 ``TUNNEL_RESUME_GRACE_SEC``.
 
-``Sandbox`` uses it, and only it, for every sandbox that boots its image as
-the whole VM (VM-root: the API reports ``vm`` without ``timing_sensitive``),
-from before it is ready.
+``Sandbox`` uses it, once a sandbox is ready, for every sandbox created with
+SDK 1.0 or later. Sandboxes from before SDK 1.0 use the deprecated SSH
+channels.
 """
 
 from __future__ import annotations
@@ -58,6 +61,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar
+from urllib.parse import quote
 
 import grpc
 import grpc.aio
@@ -69,8 +73,10 @@ from .._common.exceptions import (
     ConnectionError,
     InvalidRequestError,
     NotFoundError,
+    RateLimitError,
     SandboxFailedError,
     SandboxTimeoutError,
+    ServiceUnavailableError,
     ThunderError,
     UnsupportedFeatureError,
 )
@@ -84,6 +90,8 @@ from .._common.types import (
     NetworkMetrics,
     SandboxInfo,
     SandboxMetrics,
+    SandboxStatus,
+    TransferPhase,
 )
 from .._sync import AsyncBridge, bridge
 from ._jobs import new_job_id
@@ -106,6 +114,7 @@ from .spec import (
     ExecState,
     ExecStatus,
     ExitReason,
+    TransferMeter,
     TransferResult,
     UploadRequest,
     check_window,
@@ -120,6 +129,11 @@ T = TypeVar("T")
 TOKEN_REFRESH_MARGIN_SEC = 60.0
 # How long a call keeps retrying transport failures without making progress.
 RETRY_GRACE_SEC = 30.0
+# The API's error code for listing gateways when none is ready (a 503).
+GATEWAYS_UNAVAILABLE = "sandbox_gateway_unavailable"
+# How the API refuses a gateway token for a sandbox that isn't ready: one
+# briefly unreachable, or one that has stopped.
+SANDBOX_NOT_READY = "sandbox_not_ready"
 _RETRY_INITIAL_DELAY_SEC = 0.2
 _RETRY_MAX_DELAY_SEC = 5.0
 # How long one Probe may take before its gateway counts as unreachable.
@@ -200,6 +214,42 @@ class _GatewayUnavailable(Exception):
     failure."""
 
 
+async def _api_request(
+    client: Client,
+    info: Callable[[], SandboxInfo],
+    method: str,
+    path: str,
+    body: dict[str, object] | None = None,
+) -> dict[str, Any]:
+    """A request to Thunder's API that a call needs before it reaches the
+    sandbox (a gateway token, the gateway list). What may pass is raised as
+    ``_GatewayUnavailable``, so the call retries it within its grace period
+    rather than failing at once: the API unreachable or unavailable, its rate
+    limit, and the sandbox not ready. A sandbox that has stopped raises
+    ``SandboxFailedError`` instead."""
+    try:
+        return await client._request(method, path, body)
+    except (ConnectionError, ServiceUnavailableError, RateLimitError) as exc:
+        raise _GatewayUnavailable(f"Thunder is unavailable: {exc}") from exc
+    except ConflictError as exc:
+        if exc.code != SANDBOX_NOT_READY:
+            raise
+        sandbox_id = info().id
+        if await _stopped(client, sandbox_id):
+            raise SandboxFailedError(f"sandbox {sandbox_id} is no longer running") from exc
+        raise _GatewayUnavailable(f"sandbox {sandbox_id} is not ready: {exc}") from exc
+
+
+async def _stopped(client: Client, sandbox_id: str) -> bool:
+    """Whether the API reports the sandbox stopped; False if it can't be
+    asked right now, so the call retries."""
+    try:
+        response = await client._request("GET", f"/sandboxes/{quote(sandbox_id, safe='')}")
+    except (ConnectionError, ServiceUnavailableError, RateLimitError):
+        return False
+    return SandboxStatus(str(response.get("status", "unknown"))).terminal
+
+
 def _error(exc: grpc.aio.AioRpcError, what: str) -> ThunderError:
     """The SDK's exception for a call the server refused; ``code`` is the
     gRPC status's name, such as ``FAILED_PRECONDITION``."""
@@ -244,19 +294,26 @@ class _TokenSource:
         self,
         client: Client,
         info: Callable[[], SandboxInfo],
-        fetched: Callable[[], None] | None = None,
     ) -> None:
         self._client = client
         self._info = info
-        self._fetched = fetched
         self._token: str | None = None
-        self._renew_at = 0.0  # time.monotonic()
+        # On time.monotonic(): when to fetch the next, and when it expires.
+        self._renew_at = 0.0
+        self._expires_at = 0.0
         self._lock = asyncio.Lock()
 
     async def get(self, *, renew: bool = False) -> str:
+        """The token; ``renew`` fetches a new one, as after a refusal. A
+        scheduled renewal that can't be made yet keeps the current token while
+        it is still valid, and the next call tries again."""
         async with self._lock:
             if self._token is None or renew or time.monotonic() >= self._renew_at:
-                await self._fetch()
+                try:
+                    await self._fetch()
+                except _GatewayUnavailable:
+                    if renew or self._token is None or time.monotonic() >= self._expires_at:
+                        raise
             assert self._token is not None
             return self._token
 
@@ -265,7 +322,7 @@ class _TokenSource:
         body: dict[str, object] = {"sandboxId": info.id}
         if info.workspace_id != MAIN_WORKSPACE_ID:
             body["workspaceId"] = info.workspace_id
-        response = await self._client._request("POST", "/sandbox-gateway/token", body)
+        response = await _api_request(self._client, self._info, "POST", "/sandbox-gateway/token", body)
         token = response.get("token")
         if not isinstance(token, str) or not token:
             raise SandboxFailedError("Thunder did not return a gateway token")
@@ -275,9 +332,8 @@ class _TokenSource:
         if lifetime <= 2 * TOKEN_REFRESH_MARGIN_SEC:
             lifetime = _SKEWED_TOKEN_LIFETIME_SEC
         self._token = token
-        self._renew_at = time.monotonic() + lifetime - TOKEN_REFRESH_MARGIN_SEC
-        if self._fetched is not None:
-            self._fetched()
+        self._expires_at = time.monotonic() + lifetime
+        self._renew_at = self._expires_at - TOKEN_REFRESH_MARGIN_SEC
 
 
 # ============================================================ gateways
@@ -397,6 +453,7 @@ class GRPCChannel(ExecutionChannel):
     defines it."""
 
     name = "grpc"
+    kind = "a sandbox"
     exec_support: ClassVar = {
         field: SUPPORTED
         for field in (
@@ -419,13 +476,12 @@ class GRPCChannel(ExecutionChannel):
     def __init__(self, client: Client, info: Callable[[], SandboxInfo]) -> None:
         self._client = client
         self._info = info
-        self._tokens = _TokenSource(client, info, self._renew_ssh_credential)
+        self._tokens = _TokenSource(client, info)
         self._connection: _Connection | None = None
         # Dropped connections that calls are still using.
         self._retired: set[_Connection] = set()
         self._connect_lock = asyncio.Lock()
         self._tunnels: weakref.WeakSet[_GRPCTunnel] = weakref.WeakSet()
-        self._ssh_renewal: asyncio.Task[None] | None = None
 
     @property
     def _sandbox_id(self) -> str:
@@ -471,7 +527,9 @@ class GRPCChannel(ExecutionChannel):
             await self._release(connection)
 
     async def _select(self) -> _Connection:
-        response = await self._client._request("GET", "/sandbox-gateway/gateways")
+        # The API reports no gateway ready (GATEWAYS_UNAVAILABLE) as
+        # unavailable, which is retried like any gateway outage.
+        response = await _api_request(self._client, self._info, "GET", "/sandbox-gateway/gateways")
         addresses = tuple(
             str(item["address"])
             for item in response.get("gateways") or []
@@ -494,8 +552,7 @@ class GRPCChannel(ExecutionChannel):
         probes = [result for result in results if isinstance(result, _Probe)]
         refusals = [result for result in results if isinstance(result, BaseException)]
         # A gateway that refused, while another serves the sandbox, is left
-        # out: only a refusal from every gateway
-        # that answered is the answer.
+        # out: a refusal is the answer only when no gateway serves it.
         chosen = _choose(probes)
         for connection in connections:
             if chosen is None or connection is not chosen.connection:
@@ -510,20 +567,6 @@ class GRPCChannel(ExecutionChannel):
             )
         self._watch(chosen.connection)
         return chosen.connection
-
-    def _renew_ssh_credential(self) -> None:
-        """Keep the SSH certificate that ``ssh_command`` names valid while this
-        sandbox is in use: checked whenever the token is renewed, and minted
-        again only when it is close to expiring. In the background, so it
-        never slows or fails the call that renewed the token."""
-        if self._ssh_renewal is not None and not self._ssh_renewal.done():
-            return
-        self._ssh_renewal = asyncio.ensure_future(self._ensure_ssh_credential())
-
-    async def _ensure_ssh_credential(self) -> None:
-        # Best effort: without it only ssh_command fails, and says why.
-        with contextlib.suppress(Exception):
-            await self._client._credentials_for(self._info().workspace_id).ensure(self._client)
 
     def _watch(self, connection: _Connection) -> None:
         """Choose again once the gateway lets ``connection`` go: one shutting
@@ -548,8 +591,9 @@ class GRPCChannel(ExecutionChannel):
         """One gateway's Probe for this sandbox, or None if it can't be reached
         in time. A refusal every gateway would give (``_PROBE_REFUSALS``) is
         raised as it came: the caller's retry renews a refused token, and
-        fails at once for a sandbox that is gone or has ended. The connection is left open: other calls may be using it,
-        and the caller decides what becomes of it.
+        fails at once for a sandbox that is gone or has ended. The connection
+        is left open: other calls may be using it, and the caller decides what
+        becomes of it.
 
         The clock starts once the channel is connected, so the round trip
         leaves out the TCP and TLS handshakes."""
@@ -583,7 +627,7 @@ class GRPCChannel(ExecutionChannel):
                 return
             try:
                 probe = await self._probe(connection, await self._metadata())
-            except (grpc.aio.AioRpcError, ThunderError):
+            except (grpc.aio.AioRpcError, ThunderError, _GatewayUnavailable):
                 # Choosing again reports the cause.
                 probe = None
             if probe is None or not probe.serving:
@@ -664,6 +708,10 @@ class GRPCChannel(ExecutionChannel):
                 write_upload_archive, source, spool, directory_times=False  # type: ignore[arg-type]
             )
             size = spool.tell()
+            opening.size = size
+            meter = request.meter
+            if meter is not None:
+                meter.transferring(size)
             # OUT_OF_RANGE: the sandbox has less than it said (it restarted
             # since): ask again where to resume, like after any failure.
             retry = _Retry(self, what, resumable=frozenset({grpc.StatusCode.OUT_OF_RANGE}))
@@ -679,15 +727,19 @@ class GRPCChannel(ExecutionChannel):
                             # After a failure: the request alone reports where to resume.
                             _messages([pb.UploadMessage(request=opening)])
                             if offset is None
-                            else _upload_messages(opening, spool, offset, size)
+                            else _upload_messages(opening, spool, offset, size, meter)
                         )
                         reply = await connection.sandbox.Upload(messages, metadata=metadata)
                 except (grpc.aio.AioRpcError, _GatewayUnavailable) as exc:
+                    # Before the retry's wait: bytes are to be sent again.
+                    _resending(meter)
                     await retry.failed(exc)
                     offset = None
                     continue
                 if reply.done:
                     return TransferResult(os.fsdecode(reply.path))
+                # The sandbox has less than all of it: the rest is sent again.
+                _resending(meter)
                 if offset is not None and reply.offset <= offset:
                     raise SandboxFailedError(f"{what}: the sandbox accepted no data")
                 offset = reply.offset
@@ -713,7 +765,9 @@ class GRPCChannel(ExecutionChannel):
         extracted.mkdir()
         try:
             with open(transfer_root / "download.tar", "w+b") as spool:
-                await self._receive(request.source, contents_only, spool, what)
+                await self._receive(request.source, contents_only, spool, what, request.meter)
+                if request.meter is not None:
+                    request.meter.phase(TransferPhase.FINISHING)
                 spool.seek(0)
                 root = await asyncio.to_thread(
                     extract_download_archive,
@@ -729,12 +783,24 @@ class GRPCChannel(ExecutionChannel):
             await asyncio.to_thread(shutil.rmtree, transfer_root, True)
         return TransferResult(os.fspath(target))
 
-    async def _receive(self, source: str, contents_only: bool, spool: io.BufferedRandom, what: str) -> None:
+    async def _receive(
+        self,
+        source: str,
+        contents_only: bool,
+        spool: io.BufferedRandom,
+        what: str,
+        meter: TransferMeter | None = None,
+    ) -> None:
         """The download's tar stream into ``spool``, resumed at its offset after
         a failure, and started again under a new transfer ID if the sandbox
-        lost it (ABORTED)."""
+        lost it (ABORTED). ``meter`` is TRANSFERRING from the first chunk,
+        counts what has arrived, and learns the total once the sandbox
+        reports it."""
         retry = _Retry(self, what, resumable=frozenset({grpc.StatusCode.ABORTED}))
         transfer_id = uuid.uuid4().hex
+        # The stream's length, once the sandbox reports it (None until then,
+        # and from a sandbox that never does).
+        size: int | None = None
         while True:
             try:
                 async with self._using() as (connection, metadata):
@@ -750,11 +816,28 @@ class GRPCChannel(ExecutionChannel):
                     )
                     try:
                         async for chunk in call:
+                            if meter is not None and meter.progress.phase is TransferPhase.PREPARING:
+                                meter.transferring()
+                            if chunk.HasField("size"):
+                                size = _download_size(size, chunk.size, what)
+                                if meter is not None:
+                                    meter.total(size)
                             data = _from_offset(chunk.offset, chunk.data, spool.tell(), what)
+                            if size is not None and spool.tell() + len(data) > size:
+                                raise SandboxFailedError(
+                                    f"{what}: the sandbox sent more than the {size} bytes it reported"
+                                )
                             if data:
                                 await asyncio.to_thread(spool.write, data)
                                 retry.progressed()
+                                if meter is not None:
+                                    meter.moved(spool.tell())
                             if chunk.eof:
+                                if size is not None and spool.tell() != size:
+                                    raise SandboxFailedError(
+                                        f"{what}: the sandbox ended the stream at byte "
+                                        f"{spool.tell()} of the {size} it reported"
+                                    )
                                 return
                     finally:
                         call.cancel()
@@ -762,10 +845,14 @@ class GRPCChannel(ExecutionChannel):
                 raise _GatewayUnavailable(f"{what}: the stream ended early")
             except (grpc.aio.AioRpcError, _GatewayUnavailable) as exc:
                 if isinstance(exc, grpc.aio.AioRpcError) and exc.code() is grpc.StatusCode.ABORTED:
-                    # The sandbox lost the transfer: its source is read again.
+                    # The sandbox lost the transfer: its source is read again,
+                    # and may differ in length.
                     transfer_id = uuid.uuid4().hex
+                    size = None
                     spool.seek(0)
                     spool.truncate()
+                    if meter is not None:
+                        meter.restarted()
                 await retry.failed(exc)
 
     # ------------------------------------------------------------ metrics
@@ -795,6 +882,12 @@ class GRPCChannel(ExecutionChannel):
 
     # ------------------------------------------------------------ tunnels
 
+    def ssh_user(self) -> str:
+        # The API names the login once the sandbox is ready; before then, the
+        # default: every sandbox on this channel lets root log in.
+        ssh = self._info()._ssh
+        return ssh.user if ssh is not None else "root"
+
     async def open_tunnel(self, port: int) -> TunnelHandle:
         tunnel = _GRPCTunnel(self, port)
         self._tunnels.add(tunnel)
@@ -803,10 +896,6 @@ class GRPCChannel(ExecutionChannel):
 
     async def close(self) -> None:
         await asyncio.gather(*(tunnel.close() for tunnel in list(self._tunnels)))
-        if self._ssh_renewal is not None:
-            self._ssh_renewal.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._ssh_renewal
         async with self._connect_lock:
             connections = [*self._retired, *([self._connection] if self._connection else [])]
             self._connection = None
@@ -823,9 +912,10 @@ class GRPCChannel(ExecutionChannel):
 
 class _Retry:
     """Retry policy for one call: transport failures are retried with backoff
-    until ``grace_sec`` (``RETRY_GRACE_SEC``) passes without progress, recovering the gateway
-    each time; ``UNAUTHENTICATED`` renews the token once. ``resumable`` codes
-    are retried too (an upload's OUT_OF_RANGE, a download's ABORTED)."""
+    until ``grace_sec`` (``RETRY_GRACE_SEC``) passes without progress,
+    recovering the gateway each time; ``UNAUTHENTICATED`` renews the token
+    once, and again after each progress. ``resumable`` codes are retried too
+    (an upload's OUT_OF_RANGE, a download's ABORTED)."""
 
     def __init__(
         self,
@@ -851,10 +941,16 @@ class _Retry:
         if isinstance(exc, grpc.aio.AioRpcError):
             code = exc.code()
             if code is grpc.StatusCode.UNAUTHENTICATED and not self._renewed:
-                self._renewed = True
-                await self._channel._tokens.get(renew=True)
-                return
-            if code not in _RETRYABLE and code not in self._resumable:
+                try:
+                    await self._channel._tokens.get(renew=True)
+                except _GatewayUnavailable as unavailable:
+                    # No new token yet: retried as the outage it is, and the
+                    # next refusal tries to renew again.
+                    exc = unavailable
+                else:
+                    self._renewed = True
+                    return
+            elif code not in _RETRYABLE and code not in self._resumable:
                 raise _error(exc, self._what) from exc
         elif not isinstance(exc, _GatewayUnavailable):
             raise exc
@@ -1676,16 +1772,35 @@ def _from_offset(offset: int, data: bytes, expected: int, what: str) -> bytes:
     return data[expected - offset:]
 
 
+def _download_size(known: int | None, reported: int, what: str) -> int:
+    """A download's length as a chunk reports it, which must match any the
+    transfer reported before."""
+    if known is not None and reported != known:
+        raise SandboxFailedError(
+            f"{what}: the sandbox reported the stream's length as {known}, then {reported}"
+        )
+    return reported
+
+
 async def _messages(items: list[T]) -> AsyncIterator[T]:
     for item in items:
         yield item
 
 
+def _resending(meter: TransferMeter | None) -> None:
+    """An upload call ended without the sandbox taking all of it: bytes move
+    again, so it is no longer FINISHING. The count holds where it got to."""
+    if meter is not None and meter.progress.phase is TransferPhase.FINISHING:
+        meter.phase(TransferPhase.TRANSFERRING)
+
+
 async def _upload_messages(
-    opening: pb.UploadRequest, spool: Any, offset: int, size: int
+    opening: pb.UploadRequest, spool: Any, offset: int, size: int, meter: TransferMeter | None = None
 ) -> AsyncIterator[pb.UploadMessage]:
     """The Upload call's messages: the request, then the spool from ``offset``,
-    the last chunk carrying eof (alone, for an empty remainder)."""
+    the last chunk carrying eof (alone, for an empty remainder). ``meter``
+    counts each chunk once the call has taken it, and is FINISHING once the
+    last is sent: the sandbox then unpacks it."""
     yield pb.UploadMessage(request=opening)
     position = offset
     while True:
@@ -1703,7 +1818,11 @@ async def _upload_messages(
             eof=last,
         ))
         position += len(data)
+        if meter is not None:
+            meter.moved(position)
         if last:
+            if meter is not None:
+                meter.phase(TransferPhase.FINISHING)
             return
 
 

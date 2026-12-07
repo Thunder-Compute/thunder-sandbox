@@ -27,7 +27,7 @@ from thunder_sandbox._common.types import (
     Resources,
     SandboxInfo,
     SandboxStatus,
-    SSHConnection,
+    _SSHEndpoint,
 )
 from thunder_sandbox.channels import _jobs, _ssh_base
 from thunder_sandbox.channels._jobs import JobSpec, JobState, JobStatus, RemoteJobPaths
@@ -56,8 +56,7 @@ def info(**changes: object) -> SandboxInfo:
         resources=Resources(cpu=4, memory_gib=32, storage_gib=50),
         network_policy=NetworkPolicy("open"),
         created_at=datetime.now(timezone.utc),
-        ssh=SSHConnection("sandbox.example", 22, "root"),
-        vm=True,
+        _ssh=_SSHEndpoint("sandbox.example", 22, "root"),
         image_id="image",
     )
     fields.update(changes)
@@ -108,7 +107,7 @@ class SupportTest(unittest.IsolatedAsyncioTestCase):
             ssh._start_job = mock.AsyncMock(return_value="started")  # type: ignore[method-assign]
             await ssh.exec(ExecRequest(EXEC_ID, ("id",), user="agent", group=1000))
         host = SSHHostChannel(mock.Mock(), info)
-        with self.assertRaisesRegex(UnsupportedFeatureError, "runs commands as its SSH user"):
+        with self.assertRaisesRegex(UnsupportedFeatureError, "runs commands as its default user"):
             await host.exec(ExecRequest(EXEC_ID, ("id",), user="agent"))
 
     def test_terminate_grace_period_is_checked_like_exec(self) -> None:
@@ -170,6 +169,7 @@ class KillRequestTest(unittest.TestCase):
         command = _jobs.submission_command(spec(), "true", RemoteJobPaths(EXEC_ID))
         self.assertRegex(command, r'nohup setsid sh "\$job/launch.sh" [^\n]* 9>&- &')
 
+    @unittest.skipUnless(os.name == "posix", "needs POSIX process groups and sh")
     def test_the_kill_forms_reach_a_process_group_in_every_sh(self) -> None:
         # dash refuses "kill -TERM -- -PID" ("Illegal number"), so the forms
         # carry no "--".
@@ -178,8 +178,8 @@ class KillRequestTest(unittest.TestCase):
             with self.subTest(shell=shell):
                 group = subprocess.Popen(["sleep", "30"], start_new_session=True)
                 self.addCleanup(group.kill)
-                alive = _jobs._host_process_group("TERM").is_alive
-                send = _jobs._host_process_group("TERM").send_signal
+                alive = _jobs._direct_process_group("TERM").is_alive
+                send = _jobs._direct_process_group("TERM").send_signal
                 env = {"expected_pid": str(group.pid), "PATH": os.environ["PATH"]}
                 run = lambda script: subprocess.run(  # noqa: E731
                     [shell, "-c", script], env=env,
@@ -812,9 +812,11 @@ class HomeTest(unittest.IsolatedAsyncioTestCase):
         host._run = mock.AsyncMock(return_value=mock.Mock(stdout=""))  # type: ignore[method-assign]
         self.assertEqual(await host.home(), "/")
 
-    def test_only_the_host_channel_has_it(self) -> None:
+    async def test_other_channels_resolve_from_the_root(self) -> None:
         self.assertFalse(hasattr(SSHChannel(mock.Mock(), info), "home"))
-        self.assertFalse(hasattr(SSHDockerChannel(mock.Mock(), info), "absolute"))
+        for channel in (SSHChannel(mock.Mock(), info), SSHDockerChannel(mock.Mock(), info)):
+            self.assertEqual(await channel.absolute("work/out"), "/work/out")
+            self.assertEqual(await channel.absolute("/etc/hosts"), "/etc/hosts")
 
 
 class SharedConnectionTest(unittest.IsolatedAsyncioTestCase):

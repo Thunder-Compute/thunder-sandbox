@@ -99,7 +99,7 @@ def test_another_process_carries_on(sandbox: thunder.Sandbox) -> None:
         print(p.wait(), repr(p.stdout.read()))
         local = pathlib.Path(tempfile.mkdtemp()) / "f"
         local.write_text("written elsewhere")
-        s.filesystem.upload(local, "/tmp/from-other-process")
+        s.filesystem.upload(local, "/tmp/from-other-process").wait()
         q = s.exec("sh", "-c", "echo $((6*7))")
         print(q.stdout.read().strip(), q.id)
     """)
@@ -130,8 +130,8 @@ def test_async_forms(mode: str, client: thunder.Client) -> None:
             assert outs == [f"{i}\n" for i in range(10)]
             with tempfile.TemporaryDirectory() as tmp:
                 (Path(tmp) / "a.bin").write_bytes(b"\x00\x01")
-                await sandbox.filesystem.upload_async(Path(tmp) / "a.bin", "/tmp/a.bin")
-                await sandbox.filesystem.download_async("/tmp/a.bin", Path(tmp) / "b.bin")
+                await (await sandbox.filesystem.upload_async(Path(tmp) / "a.bin", "/tmp/a.bin")).wait_async()
+                await (await sandbox.filesystem.download_async("/tmp/a.bin", Path(tmp) / "b.bin")).wait_async()
                 assert (Path(tmp) / "b.bin").read_bytes() == b"\x00\x01"
             await sandbox.network.update_policy_async(block_network=True)
             assert sandbox.network.policy.internet_access is thunder.InternetAccess.CLOSED

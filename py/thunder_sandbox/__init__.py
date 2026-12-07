@@ -32,17 +32,19 @@ from ._common.types import (
     RestartPolicy,
     SandboxInfo,
     SandboxStatus,
-    SSHConnection,
-    SSHProxyJump,
+    SSHCredential,
+    TransferPhase,
+    TransferProgress,
     Workspace,
 )
 from .client import Client
-from .filesystem import Filesystem
+from .filesystem import Filesystem, Transfer
 from .channels.spec import ExecState, ExitReason
 from .image import Image
 from .network import Network, Tunnel
 from .process import ImageCommand, Process, StreamReader, StreamWriter
 from .sandbox import Sandbox
+from .snapshot import Snapshot, SnapshotFailedError, SnapshotStatus
 from ._version import __version__
 
 __all__ = [
@@ -51,7 +53,9 @@ __all__ = [
     "Image", "ImageCommand", "InternetAccess", "InvalidRequestError", "Network", "NetworkPolicy",
     "NotFoundError", "Pricing", "Process", "RateLimitError", "Resources", "RestartPolicy",
     "RetryableError", "Sandbox", "SandboxError", "SandboxFailedError", "SandboxInfo",
-    "SandboxStatus", "SandboxTimeoutError", "ServiceUnavailableError", "SSHConnection",
-    "SSHProxyJump", "StreamReader", "StreamWriter", "ThunderError", "ThunderPaths", "Tunnel",
+    "SandboxStatus", "SandboxTimeoutError", "ServiceUnavailableError", "Snapshot",
+    "SnapshotFailedError", "SnapshotStatus", "SSHCredential",
+    "StreamReader", "StreamWriter", "ThunderError", "ThunderPaths", "Transfer",
+    "TransferPhase", "TransferProgress", "Tunnel",
     "UnsupportedFeatureError", "Workspace", "__version__",
 ]

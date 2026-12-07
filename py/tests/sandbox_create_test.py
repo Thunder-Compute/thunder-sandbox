@@ -75,10 +75,6 @@ class _ApiTest(unittest.IsolatedAsyncioTestCase):
             return self.sandbox
         if path == "/sandboxes/sbx-1/stop":
             return {}
-        if path == "/sandboxes/ssh-certificate":
-            # Minted for a VM sandbox's ssh_command, best effort: refused here,
-            # as an API without SSH would.
-            raise thunder.UnsupportedFeatureError("no SSH certificates in these tests")
         raise AssertionError(f"unexpected request {method} {path}")
 
     def start_body(self) -> dict[str, Any]:
@@ -288,7 +284,7 @@ class InfoTest(_ApiTest):
         self.assertEqual(info.cmd, ("serve.py",))
         self.assertEqual(info.workdir, "/app")
         self.assertIs(info.restart, thunder.RestartPolicy.ALWAYS)
-        self.assertTrue(info.gateway_enabled)
+        self.assertTrue(info._gateway_enabled)
 
     async def test_no_recorded_command_reads_as_none(self) -> None:
         sandbox = await thunder.Sandbox.from_id_async("sbx-1", client=self.client)

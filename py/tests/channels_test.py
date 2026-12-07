@@ -50,6 +50,7 @@ def table(request_type: type, **rules: Rule) -> dict[str, Rule]:
 
 class FakeChannel(ExecutionChannel):
     name = "fake"
+    kind = "a fake sandbox"
     exec_support = table(
         ExecRequest,
         umask=Fixed(0o022),
@@ -173,12 +174,19 @@ class SupportTableTest(unittest.TestCase):
 
 
 class ChannelCheckTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Uploads check their source before anything else: give them one.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.source = Path(directory.name) / "x"
+        self.source.mkdir()
+
     async def test_defaults_pass_on_a_restrictive_channel(self) -> None:
         channel = FakeChannel()
         handle = await channel.exec(ExecRequest(EXEC_ID, ("true",)))
         self.assertEqual(handle.exec_id, EXEC_ID)
         self.assertEqual(len(channel.started), 1)
-        await channel.upload(UploadRequest(Path("x"), "/tmp/x"))
+        await channel.upload(UploadRequest(self.source, "/tmp/x"))
 
     async def test_attach_routes_the_image_command(self) -> None:
         # A channel that doesn't serve the image's command reports it absent.
@@ -220,14 +228,14 @@ class ChannelCheckTest(unittest.IsolatedAsyncioTestCase):
     async def test_nested_transfer_fields(self) -> None:
         channel = FakeChannel()
         await channel.upload(
-            UploadRequest(Path("x"), "/tmp/x", options=TransferOptions(contents_only=True))
+            UploadRequest(self.source, "/tmp/x", options=TransferOptions(contents_only=True))
         )
         with self.assertRaisesRegex(UnsupportedFeatureError, "options.timeout_sec"):
             await channel.upload(
-                UploadRequest(Path("x"), "/tmp/x", options=TransferOptions(timeout_sec=5))
+                UploadRequest(self.source, "/tmp/x", options=TransferOptions(timeout_sec=5))
             )
         with self.assertRaisesRegex(UnsupportedFeatureError, "does not support user"):
-            await channel.upload(UploadRequest(Path("x"), "/tmp/x", user=1000))
+            await channel.upload(UploadRequest(self.source, "/tmp/x", user=1000))
 
 
 class SpecValidationTest(unittest.TestCase):
@@ -407,30 +415,22 @@ class ReadCommandStatusTest(unittest.IsolatedAsyncioTestCase):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
         self.state = self.root / "command"
-        self.spec = self.root / "command.json"
 
-    async def read(self, spec: Path | None) -> ExecStatus:
+    async def read(self) -> ExecStatus:
         status, _ = await _image_command.read_command_status(
-            _ShellChannel(), str(self.state), None if spec is None else str(spec)  # type: ignore[arg-type]
+            _ShellChannel(), str(self.state)  # type: ignore[arg-type]
         )
         return status
 
-    async def test_no_state_directory_and_no_spec_is_no_command(self) -> None:
-        for spec in (None, self.spec):
-            with self.subTest(spec=spec), self.assertRaises(NotFoundError):
-                await self.read(spec)
+    async def test_no_state_directory_is_no_command(self) -> None:
+        with self.assertRaises(NotFoundError):
+            await self.read()
 
-    async def test_the_spec_alone_reads_as_starting(self) -> None:
-        # The supervisor hasn't created its state directory yet.
-        self.spec.write_text("{}")
-        self.assertIs((await self.read(self.spec)).state, ExecState.STARTING)
-
-    async def test_the_state_directory_wins_over_the_spec(self) -> None:
-        self.spec.write_text("{}")
+    async def test_the_state_directory_gives_the_status(self) -> None:
         self.state.mkdir()
-        self.assertIs((await self.read(self.spec)).state, ExecState.STARTING)  # no status.json yet
+        self.assertIs((await self.read()).state, ExecState.STARTING)  # no status.json yet
         (self.state / "status.json").write_text(json.dumps({"state": "running"}))
-        self.assertIs((await self.read(self.spec)).state, ExecState.RUNNING)
+        self.assertIs((await self.read()).state, ExecState.RUNNING)
 
 
 if __name__ == "__main__":

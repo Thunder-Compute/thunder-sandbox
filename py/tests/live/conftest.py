@@ -55,9 +55,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(skip)
 
 
-# TNR_LIVE_REQUIRE_GRPC=1: every channel made for a VM-root sandbox (not
-# timing_sensitive, created by this SDK) must be the gRPC channel, and
-# grpc_channels counts them, so a run proves it used gRPC.
+# TNR_LIVE_REQUIRE_GRPC=1: every channel made for a ready sandbox this SDK
+# created (a recorded image command: SDK 1.0 or later) must be the gRPC
+# channel, and grpc_channels counts them, so a run proves it used gRPC.
 REQUIRE_GRPC = os.environ.get("TNR_LIVE_REQUIRE_GRPC") == "1"
 grpc_channels = 0
 
@@ -74,10 +74,11 @@ def _require_grpc() -> Iterator[None]:
         before = self._channel
         channel = await original(self)
         info = self._info
-        if info.vm and not info.timing_sensitive and info.status is thunder.SandboxStatus.READY:
+        expects_grpc = info.restart is not None
+        if expects_grpc and info.status is thunder.SandboxStatus.READY:
             assert isinstance(channel, GRPCChannel), (
-                f"{info.id}: a ready VM-root sandbox got {type(channel).__name__} "
-                f"(gateway_enabled={info.gateway_enabled})"
+                f"{info.id}: a ready gRPC sandbox got {type(channel).__name__} "
+                f"(_gateway_enabled={info._gateway_enabled})"
             )
             if channel is not before:
                 grpc_channels += 1
@@ -88,7 +89,7 @@ def _require_grpc() -> Iterator[None]:
         yield
     finally:
         thunder.Sandbox._get_channel = original  # type: ignore[method-assign]
-        print(f"\ngRPC channels made for VM-root sandboxes: {grpc_channels}")
+        print(f"\ngRPC channels made: {grpc_channels}")
 
 
 def unique_name(label: str) -> str:
@@ -191,14 +192,14 @@ def write_text(sandbox: thunder.Sandbox, path: str, text: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(tmp) / "file"
         local.write_text(text)
-        sandbox.filesystem.upload(local, path)
+        sandbox.filesystem.upload(local, path).wait()
 
 
 def read_text(sandbox: thunder.Sandbox, path: str) -> str:
     """Read ``path`` through a download."""
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(tmp) / "file"
-        sandbox.filesystem.download(path, local)
+        sandbox.filesystem.download(path, local).wait()
         return local.read_text()
 
 

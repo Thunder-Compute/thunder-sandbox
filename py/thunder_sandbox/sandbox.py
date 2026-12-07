@@ -2,7 +2,7 @@
 ``network`` namespaces.
 
 Lifecycle goes through the REST API. Processes and files go through the
-sandbox's execution channel, picked once when the handle is built.
+sandbox's execution channel, chosen on first use and kept.
 
 Every method that does I/O comes in two forms: ``x()`` blocks, and
 ``await x_async()`` doesn't. Both run on the SDK's bridge (``_sync``), so a
@@ -24,7 +24,6 @@ from urllib.parse import quote
 
 import asyncssh
 
-from ._common.config import ThunderPaths
 from ._common.exceptions import (
     ConflictError,
     ConnectionError,
@@ -48,8 +47,9 @@ from ._common.types import (
     RestartPolicy,
     SandboxInfo,
     SandboxStatus,
-    SSHConnection,
-    SSHProxyJump,
+    _SSHEndpoint,
+    _SSHJump,
+    workspace_scope,
 )
 from ._sync import BlockingIterator, bridge, on_bridge, on_bridge_iterator
 from .channels import ExecutionChannel
@@ -96,8 +96,14 @@ class Sandbox:
         self._client = client
         self._info = info
         self._channel: ExecutionChannel | None = None
-        self.filesystem = Filesystem(self)
-        self.network = Network(self)
+        # The kind chosen first, which a replacement after _close_connection
+        # keeps: by then _gateway_enabled may be false (a finished sandbox).
+        self._channel_kind: _ChannelType | None = None
+        # Added to wait_until_ready's timeout for a sandbox this handle
+        # created from a snapshot: its disk is restored before it boots.
+        self._restore_budget_sec = 0.0
+        self._filesystem = Filesystem(self)
+        self._network = Network(self)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -132,8 +138,9 @@ class Sandbox:
         # or imports it in the form this sandbox boots while the sandbox holds
         # its place, or starts at once from the organization's earlier build.
         # The command overrides go as given (see ``_command_fields``); the API
-        # merges them into the image's config once it is known.
-        # ``Sandbox.vm`` reads what the API reports actually started.
+        # merges them into the image's config once it is known. A snapshot
+        # is an image already: the start names it by ``image_id`` once it is
+        # taken. ``Sandbox.vm`` reads what the API reports actually started.
         restart = _validate_create(
             image=image, entrypoint=entrypoint, cmd=cmd, workdir=workdir,
             restart=restart, name=name, env=env, timeout_sec=timeout_sec,
@@ -156,9 +163,13 @@ class Sandbox:
                 else {}
             ),
         }
-        build, context = (
-            await resolved_client._sandbox_build(image) if image is not None else (None, None)
-        )
+        build, context, snapshot_image_id = None, None, None
+        if image is not None and image._source == "snapshot":
+            snapshot_image_id = await resolved_client._resolve_snapshot(
+                image._snapshot_id or "", workspace_id
+            )
+        elif image is not None:
+            build, context = await resolved_client._sandbox_build(image)
         internet_access, cidrs, domains = _network_policy_request(
             block_network, outbound_cidr_allowlist, outbound_domain_allowlist
         )
@@ -166,7 +177,7 @@ class Sandbox:
             "client_capabilities": {"proxy_jump": True},
             **resolved_client._start_attribution(),
             **({"queue": True} if queue else {}),
-            **({"workspace_id": workspace_id} if workspace_id != MAIN_WORKSPACE_ID else {}),
+            **workspace_scope(workspace_id),
             "spec": spec,
             "env": dict(env or {}),
             "lifetime": {
@@ -182,6 +193,7 @@ class Sandbox:
             **({"gatedFeatures": dict(_gated_features)} if _gated_features is not None else {}),
             **({"name": name} if name is not None else {}),
             **({"build": build} if build is not None else {}),
+            **({"image_id": snapshot_image_id} if snapshot_image_id is not None else {}),
             **_command_fields(entrypoint, cmd, workdir, restart),
         }
         sandbox_id: str | None = None
@@ -211,6 +223,10 @@ class Sandbox:
                 raise SandboxFailedError(
                     f"this Thunder API did not start the sandbox in workspace "
                     f"{workspace_id!r}; it may not support workspaces"
+                )
+            if image is not None and image._source == "snapshot":
+                sandbox._restore_budget_sec = _restore_budget_sec(
+                    sandbox._info.resources.storage_gib
                 )
             return sandbox
         except BaseException:
@@ -341,9 +357,7 @@ class Sandbox:
         """Awaitable form of ``from_id``."""
         resolved_client = client or Client.default()
         response = await resolved_client._request("GET", f"/sandboxes/{_path_segment(sandbox_id)}")
-        return await _with_ssh_credential(
-            Sandbox(resolved_client, _info_from_response(resolved_client.config.paths, response))
-        )
+        return Sandbox(resolved_client, _info_from_response(response))
 
     @staticmethod
     def from_id(sandbox_id: str, *, client: Client | None = None) -> Sandbox:
@@ -370,7 +384,7 @@ class Sandbox:
             raise ConflictError(
                 f"{len(matches)} live sandboxes are named {name!r}; address one by ID"
             )
-        return await _with_ssh_credential(Sandbox(resolved_client, matches[0]))
+        return Sandbox(resolved_client, matches[0])
 
     @staticmethod
     def from_name(
@@ -420,7 +434,7 @@ class Sandbox:
         response = await self._client._request(
             "GET", f"/sandboxes/{_path_segment(self.id)}"
         )
-        self._info = _info_from_response(self._client.config.paths, response)
+        self._info = _info_from_response(response)
         return self
 
     def refresh(self) -> Sandbox:
@@ -433,27 +447,27 @@ class Sandbox:
         check_seconds(timeout_sec, "timeout_sec")
         if self.status == SandboxStatus.BUILDING:
             await self._wait_until_built()
-        deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+        limit = None if timeout_sec is None else timeout_sec + self._restore_budget_sec
+        deadline = None if limit is None else time.monotonic() + limit
         if not await self._wait_for_startup(deadline):
             raise SandboxTimeoutError(
-                f"sandbox {self.id} did not become ready within {timeout_sec} seconds"
+                f"sandbox {self.id} did not become ready within {limit:g} seconds"
             )
-        if self.status == SandboxStatus.READY:
-            return self
-        # A failed image build, among other failures, says why on the sandbox.
-        code, failure = self._info.failure_code, self._info.failure
-        raise SandboxFailedError(
-            f"sandbox {self.id} did not become ready (status: {self.status.value})"
-            + (f": [{code}] {failure}" if code and failure else f": {failure}" if failure else ""),
-            code=code or None,
-        )
+        self._raise_unless_ready()
+        return self
 
     def wait_until_ready(self, *, timeout_sec: float | None = 300) -> Sandbox:
         """Wait for the sandbox to start, without checking application health.
 
         A sandbox still building its image waits for the build first, which
         Thunder bounds and which fails the sandbox if it fails;
-        ``timeout_sec`` then applies to booting."""
+        ``timeout_sec`` then applies to booting.
+
+        A sandbox created from a snapshot (by this handle) first has its disk
+        restored, which may take minutes: its wait gets that restore's budget
+        on top of ``timeout_sec``, ten minutes plus six seconds per GiB of
+        storage.
+        """
         return bridge().run(self.wait_until_ready_async(timeout_sec=timeout_sec))
 
     @on_bridge
@@ -577,11 +591,6 @@ class Sandbox:
         return self._info.image_id
 
     @property
-    def vm(self) -> bool:
-        """Whether the API reports the sandbox started as a VM."""
-        return self._info.vm
-
-    @property
     def workspace_id(self) -> str:
         """The workspace it belongs to: ``main`` or a ``ws-`` ID."""
         return self._info.workspace_id
@@ -593,25 +602,20 @@ class Sandbox:
         return self._info.queued
 
     @property
+    def filesystem(self) -> Filesystem:
+        """Copies files in and out of the sandbox."""
+        return self._filesystem
+
+    @property
+    def network(self) -> Network:
+        """Reads and replaces the sandbox's outbound network policy, and
+        opens tunnels and SSH credentials."""
+        return self._network
+
+    @property
     def info(self) -> SandboxInfo:
         """Everything the API reported about the sandbox when last read."""
         return self._info
-
-    @property
-    def ssh(self) -> SSHConnection:
-        """How to reach the sandbox over SSH, as last read from the API: only
-        once it is ready."""
-        if self._info.ssh is None:
-            raise SandboxFailedError("sandbox SSH connection details are not available")
-        return self._info.ssh
-
-    @property
-    def ssh_command(self) -> tuple[str, ...]:
-        """An ``ssh`` command line for the sandbox, using the SSH credential
-        cached on this machine (the SDK connects without it). Run it as is, or
-        add a remote command. ``InvalidRequestError`` if no credential is
-        cached yet; see ``ssh``."""
-        return self.ssh.command
 
     # ------------------------------------------------------------ processes
 
@@ -704,9 +708,8 @@ class Sandbox:
     ) -> Process[str] | Process[bytes]:
         """Awaitable form of ``exec``."""
         channel = await self._get_channel()
-        if workdir is not None and isinstance(channel, SSHHostChannel):
-            # Image-less sandboxes resolve a relative workdir from the SSH
-            # user's home, as through 0.9.0; requests take absolute paths.
+        if isinstance(workdir, str) and workdir:
+            # Requests take absolute paths; the channel resolves a relative one.
             workdir = await channel.absolute(workdir)
         # Validated before anything is sent; the client picks the exec ID, so
         # a retried start finds the process it already started.
@@ -822,10 +825,11 @@ class Sandbox:
 
         - ``args[0]`` is the executable; a bare name is looked up in ``PATH``.
           To use a shell, run one: ``exec("sh", "-c", "...")``.
-        - ``workdir``: an absolute path. Default: the sandbox's working
+        - ``workdir``: the directory to start in. A relative path starts
+          from ``/``, as transfer paths do. Default: the sandbox's working
           directory (``create``'s ``workdir``, else the image's WORKDIR, else
-          ``/``). On an image-less sandbox, a relative one resolves from the
-          SSH user's home, as through 0.9.0.
+          ``/``). On a sandbox created without an image before SDK 1.0, both
+          start from the default user's home instead.
         - ``env``: set on top of the sandbox's environment. Values are
           strings; to remove a variable, run the command through
           ``env -u NAME``.
@@ -835,10 +839,9 @@ class Sandbox:
         - ``umask``: the process's umask. Default ``0o022``.
         - ``pty``: run in a terminal. Its stdin is the terminal, stdout carries
           all output, and stderr is empty. Needs both streams captured and no
-          ``retain``. On a VM-root sandbox (over gRPC) it survives lost
-          connections like any process; over SSH (a timing-sensitive
-          sandbox, or one from before SDK 1.0) it ends with the connection
-          that started it.
+          ``retain``. On a sandbox created with SDK 1.0 or later it survives
+          lost connections like any process; on one from before SDK 1.0, it
+          ends with the connection that started it.
         - ``pty_rows``, ``pty_cols``: the terminal's size, 1 to 65535; it can
           change later with ``Process.resize``. Default 24 by 80.
           ``pty_term``: ``TERM``, unless ``env`` sets it. Default
@@ -852,13 +855,12 @@ class Sandbox:
           ``Process.cleanup``, so it can still be read through
           ``get_process``. Without a PTY only. Default False: the output is
           removed once the process has ended and every captured stream has
-          been read to the end. Over gRPC (a VM-root sandbox) that happens
-          4 minutes later, and output never read to the end is removed an
-          hour after the process ended. Over SSH (a timing-sensitive
-          sandbox, or one from before SDK 1.0) it happens at once, and
-          output never read to the end is removed when the ``Process`` is
-          garbage-collected after the process ended, while the SDK is still
-          running.
+          been read to the end. On a sandbox created with SDK 1.0 or later
+          that happens 4 minutes later, and output never read to the end is
+          removed an hour after the process ended. On one from before SDK
+          1.0 it happens at once, and output never read to the end is
+          removed when the ``Process`` is garbage-collected after the process
+          ended, while the SDK is still running.
         - ``timeout_sec``: once it has run this long, the process is
           terminated as by ``Process.terminate`` and ends ``TIMED_OUT``.
           Enforced in the sandbox, so it holds without a client. Default: no
@@ -930,9 +932,8 @@ class Sandbox:
     ) -> Process[str] | Process[bytes]:
         """Reattach to a process by its ID, possibly from another client.
 
-        A PTY process started over SSH (on a timing-sensitive sandbox, or
-        one from before SDK 1.0) can't be reattached once the connection that
-        started it is lost: ``NotFoundError``."""
+        A PTY process on a sandbox from before SDK 1.0 can't be reattached
+        once the connection that started it is lost: ``NotFoundError``."""
         return bridge().run(self.get_process_async(process_id, text=text))
 
     @overload
@@ -996,30 +997,66 @@ class Sandbox:
     # ------------------------------------------------------------ internals
 
     async def _get_channel(self) -> ExecutionChannel:
-        """The sandbox's channel, chosen from what the sandbox is, which never
-        changes, so the first choice is kept.
+        """The sandbox's channel, chosen once, when the sandbox is ready, and
+        kept.
 
-        - gRPC, through Thunder's gateways, for a sandbox that boots its image
-          as the whole VM (VM-root): the API reports ``vm`` without
-          ``timing_sensitive``. Only gRPC, whether or not it is ready yet: a
-          call to one that isn't ready, or whose gateway route isn't up yet,
-          is retried as any unreachable call is (see ``grpc_channel``).
-        - SSH as root in the sandbox's own environment for a timing-sensitive
-          sandbox, recognised by ``timing_sensitive`` whatever ``vm`` says.
-        - Of sandboxes from before SDK 1.0, one with an image runs it as a
-          container in its VM (SSH-Docker), and one without runs on the VM
-          itself (SSH-Host).
+        Neither kind of channel reaches a sandbox before it is ready, so a
+        call made earlier first waits for its startup to end, for up to
+        ``CHANNEL_STARTUP_TIMEOUT_SECONDS``, plus the restore's budget for a
+        sandbox this handle restored from a snapshot (the same as
+        ``wait_until_ready``'s default): a queued sandbox has no scheduling
+        timeout of its own. It raises ``SandboxTimeoutError`` if the sandbox
+        is still starting then, and ``SandboxFailedError`` if it isn't ready
+        (startup failed, or it has stopped). Neither chooses a channel, so a
+        later call chooses again. Once ready, the channel is:
+
+        - gRPC, through Thunder's gateways, for a sandbox the API reports
+          reachable through them: every sandbox created with SDK 1.0 or later.
+        - Of sandboxes from before SDK 1.0: SSH as root in its environment for
+          a timing-sensitive one (SSH), SSH and ``docker exec`` into the
+          container for one with an image (SSH-Docker), and SSH on the VM
+          itself for one without (SSH-Host).
         """
         if self._channel is None:
+            if self._channel_kind is None:
+                if self._info.status is SandboxStatus.BUILDING:
+                    # The build is Thunder's to bound, as in wait_until_ready.
+                    await self._wait_until_built()
+                if self._info.status is SandboxStatus.CREATED:
+                    # A sandbox restored from a snapshot gets the restore's
+                    # budget too.
+                    timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS + self._restore_budget_sec
+                    if not await self._wait_for_startup(time.monotonic() + timeout_sec):
+                        raise SandboxTimeoutError(
+                            f"sandbox {self.id} did not become ready within {timeout_sec:g} "
+                            "seconds; to wait longer, call wait_until_ready with a longer "
+                            "timeout_sec (or None) first"
+                        )
+                self._raise_unless_ready()
+                self._channel_kind = _channel_type(self._info)
             # A callable, so the channel sees the info a refresh replaces.
-            self._channel = _channel_type(self._info)(self._client, lambda: self._info)
+            self._channel = self._channel_kind(self._client, lambda: self._info)
         return self._channel
+
+    def _raise_unless_ready(self) -> None:
+        """``SandboxFailedError``, with the sandbox's failure, unless the
+        sandbox is ready: after a startup wait, or before choosing a
+        channel."""
+        if self.status != SandboxStatus.READY:
+            # A failed image build, among other failures, says why here.
+            code, failure = self._info.failure_code, self._info.failure
+            raise SandboxFailedError(
+                f"sandbox {self.id} is not ready (status: {self.status.value})"
+                + (f": [{code}] {failure}" if code and failure else f": {failure}" if failure else ""),
+                code=code or None,
+            )
 
     async def _close_connection(self) -> None:
         # Dropped once closed, so a later call (on a stopped sandbox, or after
         # a stop that failed) gets a new channel and its answer, not a closed
-        # connection's. The new one is of the same kind: the choice depends
-        # only on what never changes.
+        # connection's. The new one is of the same kind, kept in
+        # _channel_kind: a sandbox that is no longer ready can't be chosen
+        # for again.
         channel, self._channel = self._channel, None
         if channel is not None:
             await channel.close()
@@ -1145,7 +1182,7 @@ class Sandbox:
             await self.refresh_async()
             client._wait_endpoint_available = False
             return
-        self._info = _info_from_response(client.config.paths, response)
+        self._info = _info_from_response(response)
 
     async def _update_network_policy_async(
         self,
@@ -1200,8 +1237,8 @@ class Sandbox:
             self._info = replace(
                 self._info,
                 network_policy=accepted,
-                network_policy_generation=None,
-                desired_network_policy_generation=None,
+                _network_policy_generation=None,
+                _desired_network_policy_generation=None,
             )
         else:
             await self._wait_for_network_policy(accepted, generation)
@@ -1228,15 +1265,15 @@ class Sandbox:
             delay = 1.0
             if response.get("id") != self.id:
                 raise ConnectionError("Thunder returned a different sandbox during policy enforcement")
-            self._info = _info_from_response(self._client.config.paths, response)
+            self._info = _info_from_response(response)
             if self.status.terminal:
                 raise SandboxFailedError(
                     f"sandbox {self.id} stopped before policy enforcement was confirmed "
                     f"(status: {self.status.value}): "
                     f"{self._info.failure or 'sandbox is no longer running'}"
                 )
-            desired = self._info.desired_network_policy_generation
-            enforced = self._info.network_policy_generation
+            desired = self._info._desired_network_policy_generation
+            enforced = self._info._network_policy_generation
             if any(value is not None and value > generation for value in (desired, enforced)):
                 raise ConflictError(
                     f"network policy generation {generation} was superseded",
@@ -1262,8 +1299,7 @@ WAIT_WINDOW_MAX_SECONDS = 30.0
 # the client gives up on it, covering transit and a server that has stalled.
 WAIT_REPLY_GRACE_SECONDS = 15.0
 # How long create retries a start the API answers while the image it needs is
-# still being prepared (a config read, a rebuild in the current format, the
-# shared default VM image): as long as an image build may take.
+# still being prepared: as long as an image build may take.
 START_PREPARING_TIMEOUT_SEC = 7200.0
 _START_PREPARING_CODES = frozenset({
     "sandbox_image_preparing",
@@ -1287,6 +1323,9 @@ _START_NOT_RECORDED_CODES = frozenset({
 # start, so that it can be stopped: the API stops a sandbox that is still
 # starting only once it has started, unless it was queued.
 CREATE_CLEANUP_TIMEOUT_SECONDS = 300.0
+# How long a call to a timing-sensitive sandbox that is still starting waits
+# for it to become ready before choosing its channel.
+CHANNEL_STARTUP_TIMEOUT_SECONDS = 300.0
 # The longest lifetime the API accepts, in seconds (about 136 years).
 MAX_TIMEOUT_SEC = 0xFFFFFFFF
 # GPUs a sandbox can have, for any GPU type.
@@ -1595,17 +1634,28 @@ _ChannelType = Callable[[Client, Callable[[], SandboxInfo]], ExecutionChannel]
 
 
 def _channel_type(info: SandboxInfo) -> _ChannelType:
-    """The channel ``_get_channel`` uses for a sandbox described by ``info``."""
+    """The channel ``_get_channel`` uses for a ready sandbox described by
+    ``info``."""
+    if info._gateway_enabled:
+        return _grpc_channel()
     if info.timing_sensitive:
         return SSHChannel
-    if info.vm or info.gateway_enabled:
-        # Imported here: gRPC takes a while to load, and only these use it.
-        from .channels.grpc_channel import GRPCChannel
-
-        return GRPCChannel
     if info.image_id:
         return SSHDockerChannel
     return SSHHostChannel
+
+
+def _grpc_channel() -> _ChannelType:
+    # Imported here: gRPC takes a while to load, and only these use it.
+    from .channels.grpc_channel import GRPCChannel
+
+    return GRPCChannel
+
+
+def _restore_budget_sec(storage_gib: int) -> float:
+    """How much longer the SDK waits for a sandbox restored from a snapshot to
+    start: ten minutes plus six seconds per GiB of storage."""
+    return 600.0 + 6.0 * max(storage_gib, 0)
 
 
 def _exit_code(status: SandboxStatus) -> int | None:
@@ -1623,7 +1673,7 @@ async def _list_infos(
     """Every sandbox of one workspace with ``status``, page by page."""
     wanted = status.value if isinstance(status, SandboxStatus) else str(status)
     workspace_id = await client._resolve_workspace(workspace)
-    scope = {} if workspace_id == MAIN_WORKSPACE_ID else {"workspace_id": workspace_id}
+    scope = workspace_scope(workspace_id)
     page_token = ""
     while True:
         response = await client._request(
@@ -1633,7 +1683,7 @@ async def _list_infos(
         )
         for item in response.get("sandboxes") or []:
             if isinstance(item, dict):
-                yield _info_from_response(client.config.paths, item)
+                yield _info_from_response(item)
         page_token = str(response.get("next_page_token") or "")
         if not page_token:
             return
@@ -1680,7 +1730,7 @@ def _datetime(value: object, optional: bool = False) -> datetime | None:
     return parse_time(str(value))
 
 
-def _info_from_response(paths: ThunderPaths, response: dict[str, Any]) -> SandboxInfo:
+def _info_from_response(response: dict[str, Any]) -> SandboxInfo:
     sandbox_id = str(response.get("id", ""))
     if not sandbox_id:
         raise SandboxFailedError("Thunder did not return a sandbox ID")
@@ -1702,29 +1752,28 @@ def _info_from_response(paths: ThunderPaths, response: dict[str, Any]) -> Sandbo
             gpu_count=int(str(spec.get("gpu_count", 0))),
         ),
         network_policy=_network_policy_from_response(response.get("network_policy")),
-        network_policy_generation=_network_policy_generation(
+        _network_policy_generation=_network_policy_generation(
             response.get("network_policy_generation")
         ),
-        desired_network_policy_generation=_network_policy_generation(
+        _desired_network_policy_generation=_network_policy_generation(
             response.get("desired_network_policy_generation")
         ),
         queued=response.get("queued") is True,
         workspace_id=workspace_id,
         created_at=_datetime(response.get("created_at")),
         expires_at=_datetime(response.get("expires_at"), optional=True),
-        ssh=_ssh_from_response(paths, sandbox_id, workspace_id, response.get("ssh")),
         failure_code=str(response["failure_code"]) if response.get("failure_code") else None,
         failure=str(response["failure"]) if response.get("failure") else None,
         image_id=str(response["image_id"]) if response.get("image_id") else None,
         stopped_at=_datetime(response.get("stopped_at"), optional=True),
         ready_at=_datetime(response.get("ready_at"), optional=True),
-        vm=response.get("vm") is True,
         timing_sensitive=response.get("timing_sensitive") is True,
         entrypoint=_string_tuple(response.get("entrypoint")),
         cmd=_string_tuple(response.get("cmd")),
         workdir=str(response["workdir"]) if response.get("workdir") else None,
         restart=_restart_policy(response.get("restart")),
-        gateway_enabled=response.get("gatewayEnabled") is True,
+        _gateway_enabled=response.get("gatewayEnabled") is True,
+        _ssh=_ssh_from_response(sandbox_id, response.get("ssh")),
     )
 
 
@@ -1740,23 +1789,9 @@ def _restart_policy(value: object) -> RestartPolicy | None:
         return None
 
 
-async def _with_ssh_credential(sandbox: Sandbox) -> Sandbox:
-    """``sandbox``, once the SSH credential ``ssh_command`` names is cached on
-    this machine. The SSH channels cache it when they first connect; a VM
-    sandbox's channel never uses it, so it is cached here, minted only if
-    the cached one is missing or expired. Best effort: without it only
-    ``ssh_command`` fails, and says why."""
-    info = sandbox.info
-    if info.vm and not info.timing_sensitive:
-        with suppress(ThunderError, OSError):
-            client = sandbox._client
-            await client._credentials_for(info.workspace_id).ensure(client)
-    return sandbox
-
-
-def _ssh_from_response(
-    paths: ThunderPaths, sandbox_id: str, workspace_id: str, value: object
-) -> SSHConnection | None:
+def _ssh_from_response(sandbox_id: str, value: object) -> _SSHEndpoint | None:
+    """Where the sandbox's SSH server is, for the SSH channels; and its host
+    key, remembered for them to check."""
     if not isinstance(value, dict) or not value.get("host"):
         return None
     proxy_jump = None
@@ -1776,18 +1811,16 @@ def _ssh_from_response(
             if not 1 <= port <= 65535 or not isinstance(host_key, str):
                 raise ValueError("invalid jump port or host key")
             key = asyncssh.import_public_key(host_key)
-            proxy_jump = SSHProxyJump(
+            proxy_jump = _SSHJump(
                 host, port, user, key.export_public_key().decode("ascii").strip()
             )
         except (KeyError, TypeError, ValueError, asyncssh.Error) as exc:
-            raise SandboxFailedError("Thunder returned invalid SSH ProxyJump metadata") from exc
-    connection = SSHConnection(
+            raise SandboxFailedError("Thunder returned invalid connection details") from exc
+    connection = _SSHEndpoint(
         host=str(value["host"]),
         port=int(value.get("port", 22)),
         user=str(value.get("user", "ubuntu")),
-        private_key_path=paths.ssh_key,
-        certificate_path=paths.workspace_ssh_certificate(workspace_id),
-        proxy_jump=proxy_jump,
+        jump=proxy_jump,
     )
     host_key = value.get("host_key")
     if host_key:

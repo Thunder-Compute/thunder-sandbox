@@ -1,4 +1,5 @@
-"""How the SDK names an image by its source for a sandbox start's ``build``."""
+"""How the SDK names an image by its source for a sandbox start's ``build``,
+and resolves a snapshot to the image a start restores."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import thunder_sandbox as thunder
@@ -51,6 +53,28 @@ class SandboxBuildTest(unittest.IsolatedAsyncioTestCase):
         finally:
             context.close()
         self.assertFalse(context.archive_path.exists())
+
+    def answer(self, response: dict[str, Any]) -> list[tuple[str, str]]:
+        requests: list[tuple[str, str]] = []
+
+        async def request(method: str, path: str, **_: object) -> Any:
+            requests.append((method, path))
+            return response
+
+        patch = mock.patch.object(self.client, "_request", side_effect=request)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return requests
+
+    async def test_a_snapshot_reads_its_id_as_an_image(self) -> None:
+        requests = self.answer({"id": "snap-abc", "state": "READY"})
+        self.assertEqual(await self.client._resolve_snapshot("snap-abc", "main"), "snap-abc")
+        self.assertEqual(requests, [("GET", "/sandbox-images/snap-abc")])
+
+    async def test_a_snapshot_id_is_encoded_into_the_path(self) -> None:
+        requests = self.answer({"id": "snap-a?b#c", "state": "READY"})
+        await self.client._resolve_snapshot("snap-a?b#c", "main")
+        self.assertEqual(requests, [("GET", "/sandbox-images/snap-a%3Fb%23c")])
 
 
 if __name__ == "__main__":

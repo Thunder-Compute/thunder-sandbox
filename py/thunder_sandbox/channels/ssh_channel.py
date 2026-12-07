@@ -1,17 +1,12 @@
-"""The channel of a timing-sensitive (gVisor) sandbox, over SSH as root. Deprecated."""
+"""The channel of a timing-sensitive (gVisor) sandbox from before SDK 1.0,
+over SSH as root. Deprecated."""
 
 from __future__ import annotations
 
 from typing import ClassVar
 
-from ._image_command import (
-    GVISOR_COMMAND_STATE,
-    VM_ROOT_COMMAND_SPEC,
-    VM_ROOT_COMMAND_STATE,
-    ImageCommandHandle,
-    read_command_status,
-)
-from ._remote import _VM_IMAGE_WORKDIR, _remote_command
+from ._image_command import COMMAND_STATE, ImageCommandHandle, read_command_status
+from ._remote import _IMAGE_WORKDIR, _remote_command
 from ._ssh_base import (
     STDIN_UNSUPPORTED,
     TIMEOUT_UNSUPPORTED,
@@ -29,14 +24,18 @@ from .spec import (
 
 
 class SSHChannel(_SSHChannelBase):
-    """Commands and files of a timing-sensitive sandbox, over SSH as root.
-    Deprecated. ``Sandbox`` never uses it for a VM-root sandbox, which is
-    reached over gRPC only.
+    """Commands and files of a timing-sensitive sandbox from before SDK 1.0,
+    over SSH as root. Deprecated.
+
+    ``Sandbox`` uses it only for a timing-sensitive sandbox that, once
+    ready, can't be reached through Thunder's gateways; every sandbox created with SDK 1.0 or later
+    uses the gRPC channel.
 
     Fixed behaviour beyond the support table:
 
-    - A command starts in the image's working directory (the sandbox's
-      effective workdir, else ``/``) unless ``workdir`` is given.
+    - A command starts in the sandbox's working directory (create's
+      ``workdir``, else the image's ``WORKDIR``, else ``/``) unless
+      ``workdir`` is given.
     - Its environment is root's SSH login: ``/etc/environment`` (the image's
       ``ENV`` overlaid with the sandbox's env), ``HOME``, ``USER``,
       ``LOGNAME``, ``SHELL`` and the ``SSH_*`` variables. With a ``user``,
@@ -54,6 +53,7 @@ class SSHChannel(_SSHChannelBase):
     """
 
     name = "ssh"
+    kind = "a timing-sensitive sandbox from before SDK 1.0"
     OWNER = "uploads are owned by root:root"
     exec_support: ClassVar = {
         "workdir": SUPPORTED,
@@ -91,19 +91,9 @@ class SSHChannel(_SSHChannelBase):
             user=_identity_text(request),
         )
         if request.workdir is None:
-            command = _VM_IMAGE_WORKDIR + command
+            command = _IMAGE_WORKDIR + command
         return UMASK_PREFIX + command
 
     async def _attach_image_command(self) -> ExecHandle:
-        # A timing-sensitive sandbox keeps the command's state in its
-        # container, a VM sandbox on its disk; ``vm`` is true for both, so
-        # timing_sensitive tells them apart.
-        # A timing-sensitive sandbox has its state from the start; a VM
-        # sandbox creates it later, so until then its spec tells whether
-        # there is a command.
-        if self._info().timing_sensitive:
-            directory, spec = GVISOR_COMMAND_STATE, None
-        else:
-            directory, spec = VM_ROOT_COMMAND_STATE, VM_ROOT_COMMAND_SPEC
-        status, open_streams = await read_command_status(self, directory, spec)
-        return ImageCommandHandle(self, directory, status, open_streams, spec)
+        status, open_streams = await read_command_status(self, COMMAND_STATE)
+        return ImageCommandHandle(self, COMMAND_STATE, status, open_streams)

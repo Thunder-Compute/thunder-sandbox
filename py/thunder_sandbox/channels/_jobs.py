@@ -1,8 +1,8 @@
 """Versioned on-sandbox job protocol used by durable SSH execution.
 
 This module deliberately contains no SSH or filesystem operations. It defines
-the values which cross that boundary so the launcher, reconnecting process
-handle, and tests agree before durable execution replaces attached channels.
+the values and shell scripts which cross that boundary, so the launcher, the
+reconnecting process handle and the tests agree on them.
 """
 
 from __future__ import annotations
@@ -93,10 +93,10 @@ def can_transition(previous: JobState, following: JobState) -> bool:
 
 @dataclass(frozen=True)
 class RemoteJobPaths:
-    """Stable host paths owned by one job.
+    """Fixed paths owned by one job, where the channel's SSH commands run.
 
-    A caller may override ``root`` in tests, but production paths are fixed and
-    never contain user-controlled path components other than a validated ID.
+    Tests may override ``root``; otherwise the paths are fixed and never
+    contain caller-controlled path components other than a validated ID.
     Ephemeral files whose names contain a shell PID stay launcher-local.
     """
 
@@ -129,7 +129,7 @@ class RemoteJobPaths:
         return self.directory / "status.json"
 
     @property
-    def supervisor_pid(self) -> PurePosixPath:
+    def launcher_pid(self) -> PurePosixPath:
         return self.directory / "supervisor.pid"
 
     @property
@@ -139,10 +139,6 @@ class RemoteJobPaths:
     @property
     def stderr(self) -> PurePosixPath:
         return self.directory / "stderr"
-
-    @property
-    def launcher_stderr(self) -> PurePosixPath:
-        return self.directory / "launcher.stderr"
 
     @property
     def submission_lock(self) -> PurePosixPath:
@@ -182,9 +178,9 @@ def _validate_text(value: str, label: str, *, empty: bool = True) -> None:
 
 @dataclass(frozen=True)
 class JobSpec:
-    """Immutable command metadata staged for recovery and operator debugging.
+    """Immutable command metadata staged for reattaching and inspection.
 
-    Recovery consumes the output, retention, and container fields. The argv,
+    Reattaching consumes the output, retention, and container fields. The argv,
     workdir, user, and environment fields preserve the submitted command's intent for
     inspection; execution itself uses the separately persisted launch script.
     """
@@ -407,7 +403,7 @@ def launcher_script(command: str, paths: RemoteJobPaths, spec: JobSpec) -> str:
     status = shlex.quote(str(paths.status))
     umask = shlex.quote(str(paths.umask))
     run_lock = shlex.quote(str(paths.run_lock))
-    supervisor_pid = shlex.quote(str(paths.supervisor_pid))
+    launcher_pid = shlex.quote(str(paths.launcher_pid))
     termination_request = shlex.quote(str(paths.termination_request))
     stdout = '"$job/stdout"' if spec.stdout == "capture" else "/dev/null"
     stderr = '"$job/stderr"' if spec.stderr == "capture" else "/dev/null"
@@ -476,7 +472,7 @@ payload_group_running() {{
 
 pid_temporary="$job/.supervisor.pid.$$"
 printf '%s\n' "$$" >"$pid_temporary"
-mv -f -- "$pid_temporary" {supervisor_pid}
+mv -f -- "$pid_temporary" {launcher_pid}
 # A signal can interrupt the shell's wait even when the payload ignores it.
 # Keep the wrapper alive until the payload really exits so status never gets
 # ahead of the process group and terminate() can enforce its SIGKILL grace.
@@ -491,7 +487,7 @@ set +e
     fi
     # The wrapper keeps 077 for its own files; the command gets the umask of
     # the session that submitted it, as a command run directly over SSH would.
-    # A job staged by an older SDK has no umask file and keeps 077.
+    # Without a readable umask file it keeps 077.
     if IFS= read -r __thunder_umask <{umask}; then
         case $__thunder_umask in
         [0-7][0-7][0-7] | [0-7][0-7][0-7][0-7]) umask "$__thunder_umask" ;;
@@ -581,8 +577,8 @@ chmod 700 -- "$stage" "$stage/launch.sh"
 : >"$stage/stdout"
 : >"$stage/stderr"
 : >"$stage/launcher.stderr"
-# A sandbox can lose power or panic at any moment, and a VM sandbox restarts
-# in place on the same disk. Without these flushes a job submitted shortly
+# A sandbox can lose power or panic at any moment, and may restart in place
+# on the same disk. Without these flushes a job submitted shortly
 # before would come back with an empty specification.
 sync -- "$stage/spec.json" "$stage/launch.sh" "$stage/status.json" "$stage/umask" "$stage/boot_id" 2>/dev/null || :
 if mv -T -- "$stage" "$job" 2>/dev/null; then
@@ -635,7 +631,7 @@ _BOOT_ID = "/proc/sys/kernel/random/boot_id"
 def _reconcile_restart(paths: RemoteJobPaths) -> str:
     """Shell which ends a job whose sandbox restarted while it was unfinished.
 
-    Its supervisor died with the old boot and nothing will start it again, so
+    Its launcher died with the old boot and nothing will start it again, so
     its status would otherwise stay unfinished forever, and its recorded PID
     may now belong to an unrelated process. Jobs from before the boot record
     have no ``boot_id`` and are left as they are.
@@ -712,7 +708,7 @@ class _ProcessGroupTarget:
 # POSIX reads the first operand after the signal as a PID even when negative.
 
 
-def _host_process_group(signal: str) -> _ProcessGroupTarget:
+def _direct_process_group(signal: str) -> _ProcessGroupTarget:
     return _ProcessGroupTarget(
         prepare="",
         send_signal=f'kill -{signal} "-$expected_pid" 2>/dev/null || true',
@@ -790,7 +786,7 @@ def signal_command(
         JobStatus(JobState.TERMINATED, pid=pid, returncode=137).to_json()
     )
     target = (
-        _host_process_group(signal)
+        _direct_process_group(signal)
         if container is None
         else _container_process_group(
             paths,
@@ -833,9 +829,9 @@ touch -- {shlex.quote(str(paths.termination_request))}
     exit 0
 fi
 expected_pid={pid}
-recorded_pid=$(cat -- {shlex.quote(str(paths.supervisor_pid))} 2>/dev/null || true)
+recorded_pid=$(cat -- {shlex.quote(str(paths.launcher_pid))} 2>/dev/null || true)
 if [ "$recorded_pid" != "$expected_pid" ]; then
-    echo 'durable job PID does not match its supervisor record' >&2
+    echo 'durable job PID does not match its launcher record' >&2
     exit 64
 fi
 {target.prepare}

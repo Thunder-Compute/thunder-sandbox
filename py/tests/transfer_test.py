@@ -59,6 +59,7 @@ class UploadArchiveTest(unittest.TestCase):
         with tarfile.open(fileobj=buffer, mode="r|") as archive:
             return {member.name: member for member in archive}
 
+    @unittest.skipUnless(os.name == "posix", "needs os.mkfifo, which only POSIX has")
     def test_keeps_modes_times_links_and_owns_everything_by_root(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             members = self.members(tree(Path(directory) / "src"))
@@ -74,6 +75,7 @@ class UploadArchiveTest(unittest.TestCase):
         for member in members.values():
             self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, "", ""))
 
+    @unittest.skipUnless(os.name == "posix", "needs os.mkfifo, which only POSIX has")
     def test_the_source_itself_is_followed_if_it_is_a_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             source = tree(Path(directory) / "src")
@@ -86,6 +88,7 @@ class UploadArchiveTest(unittest.TestCase):
 class DownloadModesTest(unittest.TestCase):
     """Local modes are set explicitly, the same on every Python."""
 
+    @unittest.skipUnless(os.name == "posix", "needs POSIX permission bits")
     def test_modes(self) -> None:
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w") as archive:
@@ -140,12 +143,14 @@ class PublishLocalTest(unittest.TestCase):
         os.chmod(payload, 0o700)
         return payload
 
+    @unittest.skipUnless(os.name == "posix", "needs POSIX permission bits")
     def test_a_new_target_and_its_parents(self) -> None:
         target = self.root / "a" / "b" / "c"
         publish_local(self.payload(), target, contents_only=False)
         self.assertEqual((target / "sub" / "file").read_text(), "fresh")
         self.assertEqual(mode(target), 0o700)
 
+    @unittest.skipUnless(os.name == "posix", "needs POSIX permission bits")
     def test_merge_keeps_extra_entries_and_copies_directory_attributes(self) -> None:
         target = self.root / "target"
         (target / "sub").mkdir(parents=True)
@@ -160,6 +165,7 @@ class PublishLocalTest(unittest.TestCase):
         self.assertEqual(int((target / "sub").stat().st_mtime), MTIME)
         self.assertEqual(mode(target), 0o700)
 
+    @unittest.skipUnless(os.name == "posix", "needs POSIX permission bits")
     def test_contents_only_leaves_the_target_directory_alone(self) -> None:
         target = self.root / "shared"
         target.mkdir()
@@ -258,6 +264,7 @@ class PublishLocalTest(unittest.TestCase):
 class UploadValidationTest(unittest.IsolatedAsyncioTestCase):
     """What's wrong with the source is refused before the sandbox is touched."""
 
+    @unittest.skipUnless(os.name == "posix", "needs os.mkfifo, which only POSIX has")
     async def test_refusals(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

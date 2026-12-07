@@ -1,9 +1,11 @@
-"""Reaching a sandbox with the system's own ssh, in both modes."""
+"""Reaching a sandbox with the system's own ssh, through the tunnel proxy."""
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -11,21 +13,35 @@ import thunder_sandbox as thunder
 
 
 @pytest.mark.skipif(shutil.which("ssh") is None, reason="needs the ssh client")
-def test_ssh_command(sandbox: thunder.Sandbox) -> None:
-    sandbox.exec("true").wait()  # a first call caches the credential, if the channel uses one
-    ssh = sandbox.refresh().ssh
-    print(f"{sandbox.id}: {ssh.user}@{ssh.host}:{ssh.port} proxy_jump={ssh.proxy_jump is not None}")
-    command = sandbox.ssh_command  # InvalidRequestError if no credential is cached
-    assert ssh.private_key_path is not None and ssh.private_key_path.is_file()
-    assert ssh.certificate_path is not None and ssh.certificate_path.is_file()
-    result = subprocess.run(
-        [*command, "echo", "over-ssh"], capture_output=True, text=True, timeout=60, check=False
-    )
+def test_ssh_through_the_tunnel(sandbox: thunder.Sandbox, mode: str) -> None:
+    if mode != "vm":
+        with pytest.raises(thunder.UnsupportedFeatureError):
+            sandbox.network.ssh_credential()
+        return
+    credential = sandbox.network.ssh_credential()
+    assert credential.identity_file.is_file() and credential.certificate_file.is_file()
+    proxy = shlex.join([sys.executable, "-m", "thunder_sandbox.tunnel", sandbox.id, "22"])
+    command = [
+        "ssh", "-F", "none",
+        "-i", str(credential.identity_file),
+        "-o", f"CertificateFile={credential.certificate_file}",
+        "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+        "-o", f"ProxyCommand={proxy}",
+        "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+        f"{credential.user}@{sandbox.id}",
+        "echo", "over-ssh",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
     assert (result.returncode, result.stdout) == (0, "over-ssh\n"), result.stderr
 
 
-def test_ssh_of_a_stopped_sandbox(make_sandbox) -> None:  # type: ignore[no-untyped-def]
-    sandbox = make_sandbox("vm", label="sshstop")
-    sandbox.terminate()
-    with pytest.raises(thunder.SandboxFailedError):
-        _ = sandbox.refresh().ssh
+def test_the_tunnel_proxy_reports_a_closed_port(sandbox: thunder.Sandbox, mode: str) -> None:
+    if mode != "vm":
+        pytest.skip("runs on VM-root sandboxes only")
+    result = subprocess.run(
+        [sys.executable, "-m", "thunder_sandbox.tunnel", sandbox.id, "1"],
+        input=b"", capture_output=True, timeout=60, check=False,
+    )
+    assert result.returncode == 1
+    assert b"thunder_sandbox.tunnel:" in result.stderr
