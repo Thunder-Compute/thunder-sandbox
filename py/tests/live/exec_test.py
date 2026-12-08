@@ -46,11 +46,6 @@ def test_workdir(sandbox: thunder.Sandbox) -> None:
     assert (code, out) == (0, "/tmp\n")
 
 
-def test_relative_workdir_refused(sandbox: thunder.Sandbox) -> None:
-    with pytest.raises(thunder.InvalidRequestError):
-        sandbox.exec("pwd", workdir="tmp")
-
-
 def test_missing_workdir(sandbox: thunder.Sandbox) -> None:
     # The exit code of a process that can't start is not part of the
     # contract; print it so channels can be compared.

@@ -23,7 +23,7 @@ from typing import Generic, TypeVar, cast
 from ._common.exceptions import SandboxFailedError, SandboxTimeoutError
 from ._common.types import RestartPolicy
 from ._sync import bridge, on_bridge
-from .channels import ExecHandle
+from .channels import DroppingStream, ExecHandle
 from .channels.spec import ExecState, ExecStatus, ExitReason
 
 T = TypeVar("T", str, bytes)
@@ -61,6 +61,15 @@ class StreamReader(Generic[T]):
         if self._decoder is not None:
             value = self._decoder.decode(chunk, final=self._eof)
         self._buffer += cast(T, value)
+
+    @property
+    def bytes_dropped(self) -> int:
+        """How many bytes of this stream the sandbox removed before they were
+        read, and so are missing from what was read: 0 unless reading fell
+        more than 192 MiB behind (see ``Sandbox.exec``). It counts the gaps
+        reached so far, so it is final once the stream has been read to its
+        end."""
+        return self._chunks.bytes_dropped if isinstance(self._chunks, DroppingStream) else 0
 
     @on_bridge
     async def read_async(self, n: int = -1) -> T:

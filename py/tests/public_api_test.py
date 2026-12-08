@@ -37,9 +37,11 @@ class SpecParityTest(unittest.TestCase):
 
     def test_upload(self) -> None:
         self.check(thunder.Filesystem.upload, UploadRequest, PUBLIC_ONLY["upload"])
+        self.check(thunder.Filesystem.start_upload, UploadRequest, PUBLIC_ONLY["upload"])
 
     def test_download(self) -> None:
         self.check(thunder.Filesystem.download, DownloadRequest, PUBLIC_ONLY["download"])
+        self.check(thunder.Filesystem.start_download, DownloadRequest, PUBLIC_ONLY["download"])
 
     def test_create(self) -> None:
         parameters = inspect.signature(thunder.Sandbox.create).parameters
@@ -50,7 +52,7 @@ class SpecParityTest(unittest.TestCase):
                 "image": None, "entrypoint": None, "cmd": None, "workdir": None,
                 "restart": thunder.RestartPolicy.NO, "name": None, "env": None, "timeout_sec": 300, "cpu": 4,
                 "memory_gib": 32, "storage_gib": 50, "gpu_type": thunder.GPUType.NONE,
-                "gpu_count": 0, "timing_sensitive": False, "queue": False,
+                "gpu_count": 0, "timing_sensitive": False, "queue": False, "region": None,
                 "block_network": False, "outbound_cidr_allowlist": None,
                 "outbound_domain_allowlist": None, "workspace": None, "client": None,
                 "_gated_features": None,

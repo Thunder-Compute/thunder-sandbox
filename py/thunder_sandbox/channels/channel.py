@@ -75,6 +75,15 @@ SupportTable = Mapping[str, Rule]
 # ============================================================ process handle
 
 
+@typing.runtime_checkable
+class DroppingStream(typing.Protocol):
+    """An output stream that can skip output the sandbox removed before it
+    was read. ``bytes_dropped`` is how much it has skipped so far."""
+
+    @property
+    def bytes_dropped(self) -> int: ...
+
+
 class ExecHandle(abc.ABC):
     """A process started by ``ExecutionChannel.exec`` or found by ``attach``.
 
@@ -93,7 +102,9 @@ class ExecHandle(abc.ABC):
 
         The iterator ends exactly at end of stream: once the process has ended
         and every byte has been delivered. A reconnectable process's stream
-        survives a lost connection with no gaps or duplicates. A stream the
+        survives a lost connection with no gaps or duplicates, except output
+        the sandbox removed before it was read, which a ``DroppingStream``
+        skips and counts. A stream the
         request discarded ends at once. Each handle's
         stream can be iterated once; a second call raises ``RuntimeError``. A step
         that raises can be retried: the stream resumes where it was.

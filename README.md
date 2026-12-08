@@ -209,19 +209,24 @@ does: a path that is an existing directory receives the source inside it, and
 missing parent directories are created.
 
 ```python
-sandbox.filesystem.upload("./data", "/data").wait()
-sandbox.filesystem.upload("./src/.", "/app").wait()      # the contents only
-sandbox.filesystem.download("/app/results", "./results").wait()
+sandbox.filesystem.upload("./data", "/data")
+sandbox.filesystem.upload("./src/.", "/app")      # the contents only
+sandbox.filesystem.download("/app/results", "./results")
 ```
 
-`upload` and `download` return a `Transfer` as soon as the copy has started:
-`wait()` (or `await wait_async()`) waits for it to finish and returns where it
-was put, raising if it failed. A bad argument raises from `upload` or
-`download` itself. Meanwhile `progress` says how far it has got, without
-asking the sandbox:
+`upload` and `download` return once the copy has finished, with the path it
+was put at, and raise if it failed. Awaiting `upload_async` or
+`download_async` does the same, and cancelling it cancels the copy.
+
+To follow a long copy, or do other work while it runs, `start_upload` and
+`start_download` return a `Transfer` as soon as the copy has started. A bad
+argument raises from them; anything later only from `wait()` (or
+`await wait_async()`), which waits for the copy to finish and returns where it
+was put. Meanwhile `progress` says how far it has got, without asking the
+sandbox:
 
 ```python
-transfer = sandbox.filesystem.upload("./dataset", "/data")
+transfer = sandbox.filesystem.start_upload("./dataset", "/data")
 while transfer.progress.phase not in (thunder.TransferPhase.DONE, thunder.TransferPhase.FAILED):
     p = transfer.progress                # phase, bytes_done, bytes_total
     print(p.phase.value, p.bytes_done, p.bytes_total)
@@ -233,9 +238,10 @@ transfer.wait()
 packed, and a download learns it partway through. The counts include a little
 packing overhead. They never go backwards when a lost connection is resumed,
 but start over if the sandbox has to begin a download again. Sandboxes created
-before SDK 1.0 report only the phase. A transfer runs to the end whether or not
-anyone waits for it; `wait(timeout_sec=...)` limits only the wait, while `upload`'s and
-`download`'s own `timeout_sec` bounds the transfer.
+before SDK 1.0 report only the phase. A started transfer runs to the end whether or
+not anyone waits for it, unless this process exits first, and a failure
+nobody waits for is not reported; `wait(timeout_sec=...)` limits only the
+wait, while the `timeout_sec` given to the transfer bounds the transfer.
 
 Relative sandbox paths, here and in `exec`'s `workdir`, start from `/` (on a
 sandbox created without an image before SDK 1.0, from the default user's home),

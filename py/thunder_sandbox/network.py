@@ -72,7 +72,8 @@ class Network:
         - Neither allowlist given (both None) allows all outbound traffic.
         - Either allowlist given restricts traffic to what the two allow: an
           omitted or empty allowlist then allows nothing of its kind.
-        - ``outbound_cidr_allowlist`` takes CIDRs such as ``10.0.0.0/8``.
+        - ``outbound_cidr_allowlist`` takes IPv4 CIDRs such as ``10.0.0.0/8``.
+          IPv6 isn't supported.
         - ``outbound_domain_allowlist`` takes ``example.com``,
           ``*.example.com`` (its subdomains) or ``*`` (any name).
         - ``timeout_sec`` bounds the wait for enforcement. Default 300.

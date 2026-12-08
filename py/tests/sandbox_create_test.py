@@ -89,12 +89,22 @@ class CreateTest(_ApiTest):
         self.assertEqual(body["sdkVersion"], __version__)
         self.assertEqual(body["source"], "tests")
         self.assertEqual(body["restart"], "no")
-        for absent in ("entrypoint", "cmd", "workdir", "image_id", "vm", "timing_sensitive"):
+        for absent in ("entrypoint", "cmd", "workdir", "image_id", "vm", "timing_sensitive", "region"):
             self.assertNotIn(absent, body)
         self.assertEqual(body["spec"], {"cpu_count": 4, "memory_gib": 32, "storage_gib": 50})
         self.assertEqual(body["lifetime"], {"enforce_ttl": True, "max_ttl_seconds": 300})
         self.assertEqual(body["network_policy"]["internet_access"], "open")
         self.assertEqual(sandbox.id, "sbx-1")
+        self.assertIsNone(sandbox.region)
+
+    async def test_region_is_sent_as_given_and_read_back(self) -> None:
+        self.sandbox["region"] = "us"
+        for region in ("us", "eu-west", " US-East "):
+            sandbox = await thunder.Sandbox.create_async(client=self.client, region=region)
+            # Sent as given: the API normalizes and refuses unknown regions.
+            self.assertEqual(self.start_body()["region"], region)
+        self.assertEqual(sandbox.region, "us")
+        self.assertEqual(sandbox.info.region, "us")
 
     async def test_overrides_are_sent_as_given(self) -> None:
         await thunder.Sandbox.create_async(
@@ -188,7 +198,7 @@ class CreateTest(_ApiTest):
             timeout_sec=2**32 - 1,
             gpu_type=thunder.GPUType.H100,
             gpu_count=8,
-            outbound_cidr_allowlist=[" 10.1.2.3/8 ", "2001:db8::/32", "0.0.0.0/0"],
+            outbound_cidr_allowlist=[" 10.1.2.3/8 ", "0.0.0.0/0"],
             outbound_domain_allowlist=["Example.COM.", "*.x.io", "*", "-odd_label.io"],
         )
         body = self.start_body()
@@ -260,8 +270,14 @@ class CreateTest(_ApiTest):
             {"outbound_cidr_allowlist": ["10.0.0.0/255.0.0.0"]},
             {"outbound_cidr_allowlist": ["10.0.0.0/08"]},
             {"outbound_cidr_allowlist": ["fe80::1%eth0/64"]},
+            {"outbound_cidr_allowlist": ["2001:db8::/32"]},
+            {"outbound_cidr_allowlist": ["::ffff:10.0.0.0/104"]},
             {"outbound_cidr_allowlist": ["10.0.0.0/33"]},
             {"outbound_domain_allowlist": ["a..b"]},
+            {"region": "us-east-1"},
+            {"region": ""},
+            {"region": "us east"},
+            {"region": ["us"]},
             {"outbound_domain_allowlist": ["*.*.x.io"]},
             {"outbound_domain_allowlist": ["x*.io"]},
             {"outbound_domain_allowlist": ["a" * 64 + ".io"]},

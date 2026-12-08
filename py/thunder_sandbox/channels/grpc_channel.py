@@ -49,6 +49,7 @@ import collections
 import contextlib
 import gc
 import io
+import logging
 import os
 import random
 import shutil
@@ -119,6 +120,8 @@ from .spec import (
     UploadRequest,
     check_window,
 )
+
+_log = logging.getLogger("thunder_sandbox")
 
 if TYPE_CHECKING:
     from ..client import Client
@@ -1613,6 +1616,8 @@ class _OutputStream:
         self._stream = stream
         self._offset = 0
         self._eof = False
+        # Output the sandbox removed before it was read (a DroppingStream).
+        self.bytes_dropped = 0
         # The open call holds its gateway connection between steps.
         self._connection: _Connection | None = None
         self._call: Any = None
@@ -1627,6 +1632,15 @@ class _OutputStream:
             while not self._eof:
                 try:
                     message = await self._next_message()
+                    if message.offset > self._offset:
+                        # The sandbox keeps only the newest output of each
+                        # stream; what it no longer has is skipped.
+                        _log.warning(
+                            "%s of process %s: %d bytes were removed before they were read",
+                            self._name, self._handle.exec_id, message.offset - self._offset,
+                        )
+                        self.bytes_dropped += message.offset - self._offset
+                        self._offset = message.offset
                     data = _from_offset(message.offset, message.data, self._offset, self._name)
                     self._eof = message.eof
                     if data:

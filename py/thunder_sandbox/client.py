@@ -45,7 +45,7 @@ USER_AGENT = f"thunder-python-sdk/{__version__}"
 # The framework a client is used through, sent with every sandbox it creates
 # so Thunder can tell which frameworks and SDK versions are in use. A
 # wrapper passes its own name.
-DEFAULT_SOURCE = "sdk"
+DEFAULT_SOURCE = "Thunder-Compute/thunder-sandbox"
 # The API refuses a longer source.
 MAX_SOURCE_LENGTH = 64
 
@@ -202,8 +202,9 @@ class Client:
 
     def __init__(self, config: ClientConfig | None = None, *, source: str = DEFAULT_SOURCE) -> None:
         """``source`` names the framework the client is used through, for
-        Thunder's analytics only: ``"sdk"`` by default, and a wrapper's own
-        name when a wrapper makes the client. Non-empty, at most 64
+        Thunder's analytics only: ``"Thunder-Compute/thunder-sandbox"`` by
+        default, and a wrapper's own name when a wrapper makes the client,
+        such as its repository's ``owner/name``. Non-empty, at most 64
         characters."""
         if not isinstance(source, str) or not source or len(source) > MAX_SOURCE_LENGTH:
             raise InvalidRequestError(
@@ -261,7 +262,7 @@ class Client:
     def default() -> "Client":
         """The shared client, used by every call made without a ``client``.
 
-        Made from the CLI's credentials with source ``"sdk"`` on first use,
+        Made from the CLI's credentials with the default source on first use,
         unless ``from_cli(..., singleton=True)`` made it first. It is made
         again after it is closed, or in a forked child, and closed when the
         interpreter exits.
