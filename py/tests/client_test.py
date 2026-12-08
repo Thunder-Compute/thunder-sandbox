@@ -1,17 +1,14 @@
 """The client's requests: retries of what Thunder turns away for now, the
-errors it raises, and waiting for an image."""
+errors it raises."""
 
 from __future__ import annotations
 
-import asyncio
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
-
-import asyncssh
 
 from thunder_sandbox import client as client_module
 from thunder_sandbox._common.config import ClientConfig, ThunderPaths
@@ -114,16 +111,16 @@ def image(state: str, **fields: Any) -> dict[str, Any]:
     return {"id": "img", "state": state, **fields}
 
 
-READY = image("READY", managed_reference="r", managed_digest="sha256:d", mode="vm")
+READY = image("READY")
 
 
-class WaitForImageTest(ClientTestCase):
-    async def wait(self, *answers: object, deadline: float | None = None) -> Any:
-        self.client._request = mock.AsyncMock(side_effect=list(answers))  # type: ignore[method-assign]
-        return await self.client._wait_for_image(image("BUILDING"), deadline=deadline, workspace_id="main")
+class ResolveSnapshotTest(ClientTestCase):
+    async def wait(self, *answers: object) -> Any:
+        self.client._request = mock.AsyncMock(side_effect=[image("BUILDING"), *answers])  # type: ignore[method-assign]
+        return await self.client._resolve_snapshot("img", "main")
 
     async def test_a_poll_sends_the_sdk_version(self) -> None:
-        # So the image reads READY only once its configuration is recorded.
+        # So the snapshot reads READY only once its configuration is recorded.
         await self.wait(READY)
         query = self.client._request.await_args.kwargs["query"]  # type: ignore[attr-defined]
         self.assertEqual(query.get("sdkVersion"), client_module.__version__)
@@ -133,13 +130,13 @@ class WaitForImageTest(ClientTestCase):
         self.assertEqual(self.slept(), [1.0, 2.0, 4.0, 5.0, 5.0, 5.0])
 
     async def test_a_rate_limited_poll_asks_again_later(self) -> None:
-        # Every create waiting on an image polls against one limit.
-        resolved = await self.wait(
+        # Every create waiting on a snapshot polls against one limit.
+        image_id = await self.wait(
             RateLimitError("slow down", status=429, retry_after=7.0),
             ConnectionError("reset"),
             READY,
         )
-        self.assertEqual(resolved.managed_digest, "sha256:d")
+        self.assertEqual(image_id, "img")
         self.assertEqual(self.slept(), [1.0, 7.0, 4.0])
 
     async def test_polls_that_keep_failing_give_up(self) -> None:
@@ -148,43 +145,6 @@ class WaitForImageTest(ClientTestCase):
             with self.assertRaises(RateLimitError):
                 await self.wait(*[RateLimitError("slow down", status=429)] * 10)
 
-
-class UploadTest(ClientTestCase):
-    async def test_a_stalled_connection_is_retried_not_taken_for_the_window(self) -> None:
-        # asyncssh's connect_timeout raises TimeoutError, asyncio's own from 3.11.
-        attempts = [asyncio.TimeoutError(), None]
-
-        async def connect(*args: Any, **kwargs: Any) -> None:
-            failure = attempts.pop(0)
-            if failure is not None:
-                raise failure
-
-        upload = {
-            "host": "builder.invalid", "port": 22, "username": "image-upload",
-            "path": "/build-context.tar", "host_public_key": HOST_KEY,
-            "expires_at": "2999-01-01T00:00:00.123456789Z",
-        }
-        with mock.patch.object(Client, "_sftp_image_context", side_effect=connect) as sftp:
-            await self.client._upload_image_context(
-                mock.Mock(), upload, private_key=mock.Mock(), deadline=None
-            )
-        self.assertEqual(sftp.await_count, 2)
-
-    async def test_the_connection_has_a_connect_timeout_and_keepalive(self) -> None:
-        connection = mock.Mock(wait_closed=mock.AsyncMock())
-        connection.start_sftp_client.side_effect = RuntimeError("stop here")
-        with mock.patch.object(client_module.asyncssh, "connect", mock.AsyncMock(return_value=connection)) as connect, \
-                self.assertRaises(RuntimeError):
-            await self.client._sftp_image_context(
-                mock.Mock(), host="h", port=22, username="image-upload", path="/p",
-                private_key=mock.Mock(), host_key=mock.Mock(),
-            )
-        options = connect.await_args.kwargs
-        self.assertEqual(options["connect_timeout"], client_module.UPLOAD_CONNECT_TIMEOUT_SECONDS)
-        self.assertEqual(options["keepalive_interval"], client_module.UPLOAD_KEEPALIVE_INTERVAL_SECONDS)
-
-
-HOST_KEY = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
 
 
 if __name__ == "__main__":

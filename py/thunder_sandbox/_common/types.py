@@ -10,6 +10,9 @@ from pathlib import Path
 
 class SandboxStatus(str, Enum):
     CREATED = "created"
+    # Created and waiting for the image it was started on to build; it is
+    # queued for capacity and boots once the image is ready.
+    BUILDING = "building"
     READY = "ready"
     FINISHED = "finished"
     FAILED = "failed"
@@ -24,7 +27,7 @@ class SandboxStatus(str, Enum):
     @property
     def live(self) -> bool:
         """Whether the sandbox still exists and holds its name."""
-        return self in (SandboxStatus.CREATED, SandboxStatus.READY)
+        return self in (SandboxStatus.CREATED, SandboxStatus.BUILDING, SandboxStatus.READY)
 
     @property
     def terminal(self) -> bool:

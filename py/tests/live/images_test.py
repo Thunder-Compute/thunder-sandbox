@@ -52,12 +52,19 @@ def test_dockerfile_build_command_and_cache(make_sandbox, mode: str, tmp_path: P
     assert time.monotonic() - started < 60
 
 
-def test_failed_build_raises(mode: str, tmp_path: Path) -> None:
+def test_failed_build_fails_the_sandbox(mode: str, tmp_path: Path) -> None:
     (tmp_path / "Dockerfile").write_text(f"FROM {BASE_IMAGE}\nRUN exit 3\n# {uuid.uuid4().hex}\n")
-    with pytest.raises(thunder.SandboxFailedError) as error:
-        thunder.Sandbox.create(image=thunder.Image.from_dockerfile(tmp_path),
-                               timing_sensitive=(mode == "ts"), timeout_sec=60)
-    print(error.value)
+    # The sandbox is created at once and holds its place while the image
+    # builds; the build's failure fails it.
+    sandbox = thunder.Sandbox.create(image=thunder.Image.from_dockerfile(tmp_path),
+                                     timing_sensitive=(mode == "ts"), timeout_sec=60)
+    try:
+        with pytest.raises(thunder.SandboxFailedError) as error:
+            sandbox.wait_until_ready()
+        assert sandbox.status is thunder.SandboxStatus.FAILED
+        print(error.value)
+    finally:
+        sandbox.terminate()
 
 
 def test_command_overrides_and_restart(make_sandbox, mode: str) -> None:  # type: ignore[no-untyped-def]
