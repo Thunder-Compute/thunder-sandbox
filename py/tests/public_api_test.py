@@ -82,7 +82,7 @@ class ImageTest(unittest.TestCase):
     def test_equality_is_the_recipe(self) -> None:
         url = "ghcr.io/org/app"
         plain = thunder.Image.from_registry(url)
-        signed = thunder.Image.from_registry(url, "user", "secret", display_name="App")
+        signed = thunder.Image.from_registry(url, "user", "secret")
         self.assertEqual(plain, signed)
         self.assertEqual(hash(plain), hash(signed))
         self.assertNotEqual(plain, thunder.Image.from_registry(url + ":v2"))
@@ -96,7 +96,6 @@ class ImageTest(unittest.TestCase):
             plain = thunder.Image.from_dockerfile(directory)
             signed = thunder.Image.from_dockerfile(
                 directory,
-                "Env",
                 registry_host="ghcr.io",
                 registry_username="user",
                 registry_password="secret",
