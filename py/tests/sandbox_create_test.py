@@ -404,6 +404,7 @@ class WaitUntilReadyTest(_ApiTest):
         with self.assertRaises(thunder.ImageBuildError) as caught:
             await sandbox.wait_until_ready_async(timeout_sec=60)
         self.assertFalse(caught.exception.user_error)
+        self.assertTrue(caught.exception.platform_error)
         message = str(caught.exception)
         self.assertIn("INTERNAL_ERROR", message)
         self.assertIn("create the sandbox again", message)

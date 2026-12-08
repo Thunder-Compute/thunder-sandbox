@@ -469,9 +469,11 @@ class Sandbox:
         A sandbox still building its image waits for the build first, which
         Thunder bounds; ``timeout_sec`` then applies to waiting for capacity
         and booting. If the build fails, this raises ``ImageBuildError`` (a
-        ``SandboxFailedError``): its ``user_error`` says whether the image is
-        at fault, and for a failed Dockerfile step ``step``, ``exit_code``
-        and ``log`` (the step's last output lines) say how.
+        ``SandboxFailedError``): its ``cause`` says whether the image is at
+        fault (``"user"``), Thunder is (``"platform"``) or Thunder cannot
+        tell (``"unknown"``); ``error`` is the build's error text, and for a
+        failed Dockerfile step ``step``, ``exit_code`` and ``log`` (the
+        step's last output lines) say how.
 
         A sandbox created from a snapshot (by this handle) first has its disk
         restored, which may take minutes: its wait gets that restore's budget
@@ -1809,7 +1811,9 @@ def _build_failure(value: object) -> BuildFailure | None:
     """Why the sandbox's image failed to build, or None. Read tolerantly: a
     field that is missing or of the wrong type reads as empty, and an API
     without ``build_failure`` (or one that sends something else) reads as
-    None, so a failed sandbox is still reported, as a plain failure."""
+    None, so a failed sandbox is still reported, as a plain failure. A
+    missing or unrecognized cause reads as ``"unknown"``: without evidence
+    the image is neither blamed nor cleared."""
     if not isinstance(value, dict):
         return None
 
@@ -1818,13 +1822,15 @@ def _build_failure(value: object) -> BuildFailure | None:
         return field_value if isinstance(field_value, str) else ""
 
     exit_code = value.get("exit_code")
+    cause = text("cause")
     return BuildFailure(
-        cause=text("cause") or "platform",
+        cause=cause if cause in ("user", "platform") else "unknown",
         code=text("code"),
         step=text("step"),
         exit_code=exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
         log=text("log"),
         image_id=text("image_id"),
+        error=text("error"),
     )
 
 

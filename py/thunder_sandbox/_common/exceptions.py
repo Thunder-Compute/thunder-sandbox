@@ -96,26 +96,37 @@ class SandboxFailedError(SandboxError):
 
 class ImageBuildError(SandboxFailedError):
     """The sandbox failed because the image it was created from failed to
-    build. ``build_failure`` says why; ``cause``, ``code``, ``step``,
-    ``exit_code`` and ``log`` are shortcuts to it.
+    build. ``build_failure`` says why; ``cause``, ``step``, ``exit_code``,
+    ``log`` and ``error`` are shortcuts to it (``code`` is the sandbox's
+    failure code, ``build_failure.code`` the build's).
 
     With ``user_error`` (``cause == "user"``) the image is at fault: fix the
-    Dockerfile or image and create the sandbox again. Otherwise Thunder
-    failed to build it, and creating the sandbox again may succeed.
+    Dockerfile or image and create the sandbox again. With
+    ``platform_error`` (``cause == "platform"``) Thunder failed to build it,
+    and creating the sandbox again may succeed. Otherwise (``"unknown"``)
+    Thunder cannot tell: ``error`` and ``log`` say what failed.
     """
 
     def __init__(self, sandbox_id: str, summary: str, build_failure: BuildFailure,
                  *, code: str | None = None) -> None:
         lines = [f"sandbox {sandbox_id}: {summary}"]
-        if build_failure.user_error:
+        if build_failure.platform_error:
+            lines.append("The image is not at fault: create the sandbox again.")
+        else:
             log = build_failure.log.rstrip("\n").splitlines()[-IMAGE_BUILD_ERROR_LOG_LINES:]
             if log:
                 lines.append("build log (last lines):")
                 lines.extend(f"  {line}" for line in log)
-            lines.append("Fix the Dockerfile or image and create the sandbox again"
-                         " (the failing step's full log tail is on .log).")
-        else:
-            lines.append("The image is not at fault: create the sandbox again.")
+            if build_failure.user_error:
+                lines.append("Fix the Dockerfile or image and create the sandbox again"
+                             " (the failing step's full log tail is on .log).")
+            else:
+                error = build_failure.error.strip()
+                if error and error not in summary:
+                    lines.append(f"error: {error}")
+                lines.append("Check the error above: if it points at the image (a missing file,"
+                             " a base image that does not exist), fix it; otherwise create the"
+                             " sandbox again.")
         super().__init__("\n".join(lines), code=code)
         self.build_failure = build_failure
 
@@ -128,6 +139,10 @@ class ImageBuildError(SandboxFailedError):
         return self.build_failure.user_error
 
     @property
+    def platform_error(self) -> bool:
+        return self.build_failure.platform_error
+
+    @property
     def step(self) -> str:
         return self.build_failure.step
 
@@ -138,6 +153,10 @@ class ImageBuildError(SandboxFailedError):
     @property
     def log(self) -> str:
         return self.build_failure.log
+
+    @property
+    def error(self) -> str:
+        return self.build_failure.error
 
 
 class SandboxTimeoutError(SandboxError, TimeoutError):
