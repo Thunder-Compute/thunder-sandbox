@@ -361,6 +361,53 @@ class WaitUntilReadyTest(_ApiTest):
         with self.assertRaisesRegex(thunder.SandboxFailedError, "docker build failed") as caught:
             await sandbox.wait_until_ready_async(timeout_sec=60)
         self.assertEqual(caught.exception.code, "sandbox_image_build_failed")
+        # An API without build_failure: a plain failure, not an ImageBuildError.
+        self.assertNotIsInstance(caught.exception, thunder.ImageBuildError)
+
+    async def test_a_failed_build_step_raises_image_build_error(self) -> None:
+        self.sandbox["status"] = "building"
+        sandbox = await thunder.Sandbox.from_id_async("sbx-1", client=self.client)
+        self.sandbox.update(
+            status="failed", failure_code="sandbox_image_build_failed",
+            failure="Image build failed at [2/3] RUN pip install nope (exit code 1)",
+            build_failure={
+                "image_id": "img-1", "cause": "user", "code": "BUILD_FAILED",
+                "step": "[2/3] RUN pip install nope", "exit_code": 1,
+                "log": "Collecting nope\nERROR: No matching distribution found for nope\n",
+            },
+        )
+        self.client._wait_endpoint_available = False
+        with self.assertRaises(thunder.ImageBuildError) as caught:
+            await sandbox.wait_until_ready_async(timeout_sec=60)
+        error = caught.exception
+        self.assertIsInstance(error, thunder.SandboxFailedError)
+        self.assertEqual(error.code, "sandbox_image_build_failed")
+        self.assertTrue(error.user_error)
+        self.assertEqual((error.step, error.exit_code), ("[2/3] RUN pip install nope", 1))
+        self.assertIn("No matching distribution found for nope", error.log)
+        self.assertEqual(sandbox.build_failure, error.build_failure)
+        # The message alone says what failed, shows the step's output and
+        # what to do.
+        message = str(error)
+        self.assertIn("RUN pip install nope (exit code 1)", message)
+        self.assertIn("  ERROR: No matching distribution found for nope", message)
+        self.assertIn("Fix the Dockerfile or image", message)
+
+    async def test_a_platform_build_failure_says_to_retry(self) -> None:
+        self.sandbox.update(
+            status="failed", failure_code="sandbox_image_build_failed",
+            failure="Thunder could not build this image (INTERNAL_ERROR)",
+            build_failure={"image_id": "img-1", "cause": "platform", "code": "INTERNAL_ERROR", "log": "secret internals"},
+        )
+        sandbox = await thunder.Sandbox.from_id_async("sbx-1", client=self.client)
+        self.client._wait_endpoint_available = False
+        with self.assertRaises(thunder.ImageBuildError) as caught:
+            await sandbox.wait_until_ready_async(timeout_sec=60)
+        self.assertFalse(caught.exception.user_error)
+        message = str(caught.exception)
+        self.assertIn("INTERNAL_ERROR", message)
+        self.assertIn("create the sandbox again", message)
+        self.assertNotIn("build log", message)
 
 
 class NetworkPolicyTest(_ApiTest):

@@ -144,6 +144,30 @@ A private base image in a Dockerfile's `FROM` takes `registry_host`,
 that host. Credentials are never part of an image's identity, so the same
 recipe with different credentials is the same image.
 
+### When an image build fails
+
+A sandbox whose image fails to build ends `failed`, and `wait_until_ready()`
+(or any call that needs the sandbox ready) raises `thunder.ImageBuildError`, a
+`SandboxFailedError`. Its message alone says what failed and what to do; its
+attributes say the same for code:
+
+```python
+try:
+    sandbox.wait_until_ready()
+except thunder.ImageBuildError as e:
+    if e.user_error:            # the image is at fault: fix it, then create again
+        print(e.step, e.exit_code)  # "[4/7] RUN pip install foo", 1
+        print(e.log)                # the last lines of that step's output
+    else:                       # Thunder failed to build it: create again
+        print(e.code)
+```
+
+`e.cause` is `"user"` when the image is at fault (a Dockerfile step that failed,
+an image that doesn't exist or can't be pulled, one that can't boot) and
+`"platform"` when Thunder failed to build it; `e.code` is Thunder's code for the
+failure. To inspect instead of catching, read `sandbox.build_failure` (a
+`thunder.BuildFailure` with the same fields, or None) after `sandbox.refresh()`.
+
 ### The image's command
 
 A sandbox runs its image's `ENTRYPOINT` and `CMD`, which `create` can override
@@ -364,6 +388,7 @@ Every error is a `thunder.ThunderError` with the API's `code`, the HTTP
 | `CapacityError` | No capacity for these resources now (`queue=True` waits instead) |
 | `RateLimitError`, `ServiceUnavailableError` | Thunder is busy; the SDK retries briefly where that is safe, then raises |
 | `SandboxFailedError`, `SandboxTimeoutError` | A sandbox or process failed, or a wait ran out |
+| `ImageBuildError` | The sandbox's image failed to build (a `SandboxFailedError`; see [When an image build fails](#when-an-image-build-fails)) |
 | `SnapshotFailedError` | A snapshot failed and can't be used |
 | `UnsupportedFeatureError` | The sandbox can't do this, such as a tunnel to one created before SDK 1.0 |
 

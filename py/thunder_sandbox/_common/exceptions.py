@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .types import BuildFailure
+
+# How many of the failing step's last log lines an ImageBuildError's message
+# shows; the whole tail Thunder returned stays on its ``log``.
+IMAGE_BUILD_ERROR_LOG_LINES = 30
+
 
 class ThunderError(Exception):
     """Base class for all client errors.
@@ -83,6 +92,52 @@ class SandboxError(ThunderError):
 
 class SandboxFailedError(SandboxError):
     """Sandbox creation or execution failed."""
+
+
+class ImageBuildError(SandboxFailedError):
+    """The sandbox failed because the image it was created from failed to
+    build. ``build_failure`` says why; ``cause``, ``code``, ``step``,
+    ``exit_code`` and ``log`` are shortcuts to it.
+
+    With ``user_error`` (``cause == "user"``) the image is at fault: fix the
+    Dockerfile or image and create the sandbox again. Otherwise Thunder
+    failed to build it, and creating the sandbox again may succeed.
+    """
+
+    def __init__(self, sandbox_id: str, summary: str, build_failure: BuildFailure,
+                 *, code: str | None = None) -> None:
+        lines = [f"sandbox {sandbox_id}: {summary}"]
+        if build_failure.user_error:
+            log = build_failure.log.rstrip("\n").splitlines()[-IMAGE_BUILD_ERROR_LOG_LINES:]
+            if log:
+                lines.append("build log (last lines):")
+                lines.extend(f"  {line}" for line in log)
+            lines.append("Fix the Dockerfile or image and create the sandbox again"
+                         " (the failing step's full log tail is on .log).")
+        else:
+            lines.append("The image is not at fault: create the sandbox again.")
+        super().__init__("\n".join(lines), code=code)
+        self.build_failure = build_failure
+
+    @property
+    def cause(self) -> str:
+        return self.build_failure.cause
+
+    @property
+    def user_error(self) -> bool:
+        return self.build_failure.user_error
+
+    @property
+    def step(self) -> str:
+        return self.build_failure.step
+
+    @property
+    def exit_code(self) -> int | None:
+        return self.build_failure.exit_code
+
+    @property
+    def log(self) -> str:
+        return self.build_failure.log
 
 
 class SandboxTimeoutError(SandboxError, TimeoutError):
