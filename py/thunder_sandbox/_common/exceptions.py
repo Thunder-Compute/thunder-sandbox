@@ -74,7 +74,7 @@ class ConflictError(ThunderError):
 
 class UnsupportedFeatureError(ThunderError):
     """The requested feature is not supported, by Thunder or by this
-    sandbox (for example, one created before SDK 1.0)."""
+    sandbox."""
 
 
 class SandboxError(ThunderError):

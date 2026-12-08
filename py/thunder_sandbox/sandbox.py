@@ -299,8 +299,10 @@ class Sandbox:
           up after the command exits, whichever the policy. ``get_command``
           reads the command's output, state and last exit.
         - ``name``: an optional label, unique among the organization's live
-          sandboxes and released when the sandbox finishes. It never
-          addresses the sandbox: use ``id``. Printable, with no ``/`` and no
+          sandboxes and released when the sandbox finishes, so it can later
+          belong to another sandbox: store ``id``, not the name.
+          ``from_name`` finds a live sandbox by it, which makes a create
+          safe to retry. Printable, with no ``/`` and no
           whitespace at either end; not ``.`` or ``..``, nor wrapped in
           ``__``. Default: the sandbox's ID.
         - ``env``: set on top of the image's ``ENV``, for the image's command
@@ -849,8 +851,7 @@ class Sandbox:
         - ``workdir``: the directory to start in. A relative path starts
           from ``/``, as transfer paths do. Default: the sandbox's working
           directory (``create``'s ``workdir``, else the image's WORKDIR, else
-          ``/``). On a sandbox created without an image before SDK 1.0, both
-          start from the default user's home instead.
+          ``/``).
         - ``env``: set on top of the sandbox's environment. Values are
           strings; to remove a variable, run the command through
           ``env -u NAME``.
@@ -860,9 +861,7 @@ class Sandbox:
         - ``umask``: the process's umask. Default ``0o022``.
         - ``pty``: run in a terminal. Its stdin is the terminal, stdout carries
           all output, and stderr is empty. Needs both streams captured and no
-          ``retain``. On a sandbox created with SDK 1.0 or later it survives
-          lost connections like any process; on one from before SDK 1.0, it
-          ends with the connection that started it.
+          ``retain``. It survives lost connections like any process.
         - ``pty_rows``, ``pty_cols``: the terminal's size, 1 to 65535; it can
           change later with ``Process.resize``. Default 24 by 80.
           ``pty_term``: ``TERM``, unless ``env`` sets it. Default
@@ -957,10 +956,7 @@ class Sandbox:
     def get_process(
         self, process_id: str, *, text: bool = True
     ) -> Process[str] | Process[bytes]:
-        """Reattach to a process by its ID, possibly from another client.
-
-        A PTY process on a sandbox from before SDK 1.0 can't be reattached
-        once the connection that started it is lost: ``NotFoundError``."""
+        """Reattach to a process by its ID, possibly from another client."""
         return bridge().run(self.get_process_async(process_id, text=text))
 
     @overload
@@ -1431,7 +1427,7 @@ def _validate_create(
         if isinstance(amount, bool) or not isinstance(amount, int) or amount < 1:
             raise InvalidRequestError(f"{label} must be a whole number, at least 1")
     if not isinstance(gpu_type, GPUType) or gpu_type is GPUType.UNKNOWN:
-        raise InvalidRequestError("gpu_type must be a GPUType: NONE, A6000, A100, A100XL or H100")
+        raise InvalidRequestError("gpu_type must be a GPUType: NONE, A6000, L40, A100, A100XL or H100")
     if isinstance(gpu_count, bool) or not isinstance(gpu_count, int):
         raise InvalidRequestError("gpu_count must be a whole number")
     if gpu_type is GPUType.NONE and gpu_count != 0:

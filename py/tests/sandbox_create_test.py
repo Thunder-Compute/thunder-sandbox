@@ -206,6 +206,14 @@ class CreateTest(_ApiTest):
         self.assertEqual(body["network_policy"]["cidr_allowlist"][0], " 10.1.2.3/8 ")
         self.assertEqual(body["lifetime"]["max_ttl_seconds"], 2**32 - 1)
 
+    async def test_every_gpu_type_is_sent_by_name(self) -> None:
+        for gpu_type in ("A6000", "L40", "A100", "A100XL", "H100"):
+            await thunder.Sandbox.create_async(
+                client=self.client, gpu_type=thunder.GPUType(gpu_type), gpu_count=1
+            )
+            self.assertEqual(self.start_body()["spec"]["gpu_type"], gpu_type)
+        self.assertIs(thunder.GPUType("l40"), thunder.GPUType.L40)
+
     async def test_starts_refused_before_anything_was_recorded_are_retried(self) -> None:
         self.starts = [
             ServiceUnavailableError("busy", code="sandbox_create_contended", status=503),

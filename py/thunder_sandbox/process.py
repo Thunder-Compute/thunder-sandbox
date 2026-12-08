@@ -145,15 +145,9 @@ class StreamWriter(Generic[T]):
 
     A send that fails stops sending, and keeps the data it was sending, and
     everything after it, buffered. The next ``drain`` raises the error; the
-    ``drain`` after it, or a ``write``, sends again. Whether that helps
-    depends on when the sandbox was created:
-
-    - On a sandbox created with SDK 1.0 or later, the process outlives the
-      connection: sending again resends from the first byte the process
-      hasn't accepted, and the sandbox drops bytes it already has.
-    - On one from before SDK 1.0, a failed send means the connection carrying stdin broke: the process attached
-      to it is gone, part of the data may already have reached it, and
-      sending fails again.
+    ``drain`` after it, or a ``write``, sends again. The process outlives
+    the connection: sending again resends from the first byte the process
+    hasn't accepted, and the sandbox drops bytes it already has.
     """
 
     # The most one send carries; later data waits for the next one.
@@ -410,11 +404,8 @@ class Process(_ProcessBase[T]):
         otherwise kept; any other's is removed once it has been read (see
         ``exec``'s ``retain`` for when).
 
-        What else goes depends on when the sandbox was created. One created
-        with SDK 1.0 or later keeps the process's record, so
-        ``Sandbox.get_process`` still finds it, with no output, for 7 days
-        after it ended. On one from before SDK 1.0, the record goes too, and
-        ``get_process`` raises ``NotFoundError``.
+        The process's record stays, so ``Sandbox.get_process`` still finds
+        it, with no output, for 7 days after it ended.
 
         A PTY process raises ``io.UnsupportedOperation``: its output isn't
         kept, so there's nothing to remove.

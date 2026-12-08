@@ -18,12 +18,20 @@ from thunder_sandbox._common.exceptions import (
     AuthenticationError,
     ConflictError,
     ConnectionError,
+    InvalidRequestError,
     RateLimitError,
     SandboxFailedError,
     ServiceUnavailableError,
 )
 from thunder_sandbox._common.types import TransferPhase, TransferProgress
-from thunder_sandbox.channels.spec import ExecState, ExecStatus, ExitReason, TransferMeter, UploadRequest
+from thunder_sandbox.channels.spec import (
+    ExecRequest,
+    ExecState,
+    ExecStatus,
+    ExitReason,
+    TransferMeter,
+    UploadRequest,
+)
 
 try:
     import grpc
@@ -148,6 +156,48 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.code, "FAILED_PRECONDITION")
         exc.code.return_value = grpc.StatusCode.NOT_FOUND
         self.assertEqual(direct._error(exc, "status").code, "NOT_FOUND")
+
+
+
+@needs_grpc
+class ExecSizeTest(unittest.IsolatedAsyncioTestCase):
+    """An exec too large for one message is refused before it is sent: the
+    sandbox's refusal reads like a busy gateway, which would be retried."""
+
+    def channel(self) -> Any:
+        sent: list[Any] = []
+
+        async def unary(what: str, call: Any) -> Any:
+            connection = mock.Mock()
+
+            async def exec_(message: Any, *, metadata: Any) -> Any:
+                sent.append(message)
+                return pb.ExecStatus(state=pb.ExecStatus.STATE_RUNNING)
+
+            connection.sandbox.Exec = exec_
+            return await call(connection, ())
+
+        channel = mock.Mock(_sandbox_id="sbx-1", _unary=unary)
+        channel.sent = sent
+        return channel
+
+    async def test_an_oversized_command_is_refused_without_a_call(self) -> None:
+        assert direct is not None
+        channel = self.channel()
+        request = ExecRequest(
+            exec_id=EXEC_ID, args=("true",), env={"BIG": "x" * direct.MAX_REQUEST_BYTES}
+        )
+        with self.assertRaises(InvalidRequestError) as caught:
+            await direct.GRPCChannel._exec(channel, request)
+        self.assertIn("stdin or a file", str(caught.exception))
+        self.assertEqual(channel.sent, [])
+
+    async def test_a_command_under_the_limit_is_sent(self) -> None:
+        assert direct is not None
+        channel = self.channel()
+        request = ExecRequest(exec_id=EXEC_ID, args=("echo", "x" * (3 << 20)))
+        await direct.GRPCChannel._exec(channel, request)
+        self.assertEqual(len(channel.sent), 1)
 
 
 @needs_grpc

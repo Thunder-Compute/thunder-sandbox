@@ -112,9 +112,7 @@ class Network:
         every byte arrives once and in order. After that, or if the sandbox
         restarts, the next read or write raises ``ConnectionError``.
 
-        Sandboxes created before SDK 1.0 can't be connected to; they raise
-        ``UnsupportedFeatureError``. A port
-        nothing listens on raises ``ConnectionError`` after about 10
+        A port nothing listens on raises ``ConnectionError`` after about 10
         seconds, and a sandbox with 256 tunnels open ``CapacityError``.
         Close the tunnel when done, or use it as a context manager."""
         return bridge().run(self.connect_async(port))
@@ -160,9 +158,7 @@ class Network:
         with ``TNR_API_TOKEN`` if set, else the credentials ``tnr login``
         saved (under ``TNR_HOME``, if set).
 
-        Sandboxes created before SDK 1.0 can't be reached this way; they
-        raise ``UnsupportedFeatureError``. ``OSError`` if the files can't be
-        written.
+        ``OSError`` if the files can't be written.
         """
         return bridge().run(self.ssh_credential_async())
 
