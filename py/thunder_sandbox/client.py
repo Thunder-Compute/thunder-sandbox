@@ -551,8 +551,6 @@ class Client:
         if not isinstance(image, Image):
             raise InvalidRequestError("image must be created with Image.from_*()")
         build: dict[str, object] = {}
-        if image._display_name is not None:
-            build["display_name"] = image._display_name
         if image._source == "registry":
             build["registry"] = {
                 "reference": image._registry_url,

@@ -52,8 +52,8 @@ class Image:
 
     Frozen and hashable. Two images are equal when they describe the same
     recipe: the same registry URL, or the same Dockerfile directory.
-    Credentials and ``display_name`` are not part of the recipe, so they take
-    no part in equality, and the repr never shows credentials.
+    Credentials are not part of the recipe, so they take no part in
+    equality, and the repr never shows them.
     """
 
     _source: Literal["registry", "dockerfile", "snapshot"]
@@ -62,7 +62,6 @@ class Image:
     _registry_password: str | None = field(default=None, compare=False)
     _registry_host: str | None = field(default=None, compare=False)
     _context_directory: Path | None = None
-    _display_name: str | None = field(default=None, compare=False)
     _snapshot_id: str | None = None
 
     @staticmethod
@@ -89,14 +88,12 @@ class Image:
         url: str,
         username: str | None = None,
         password: str | None = None,
-        display_name: str | None = None,
     ) -> "Image":
         """A public or private registry image, such as ``"python:3.12-slim"``
         or ``"ghcr.io/org/app@sha256:..."``.
 
         ``username`` and ``password`` come together, and Thunder uses them
-        only to pull ``url``. ``display_name`` labels the image in Thunder's
-        listings: trimmed, single-line, at most 128 bytes.
+        only to pull ``url``.
         """
         if not isinstance(url, str) or not url.strip():
             raise InvalidRequestError("registry image URL must be a non-empty string")
@@ -112,19 +109,16 @@ class Image:
             )
         if username is not None:
             _validate_registry_credentials(username, password)
-        _validate_display_name(display_name)
         return Image(
             _source="registry",
             _registry_url=url.strip(),
             _registry_username=username,
             _registry_password=password,
-            _display_name=display_name,
         )
 
     @staticmethod
     def from_dockerfile(
         directory_path: str | Path,
-        display_name: str | None = None,
         *,
         registry_host: str | None = None,
         registry_username: str | None = None,
@@ -142,7 +136,7 @@ class Image:
         ``FROM``) from a private registry. All three come together, and the
         credential is offered only to ``registry_host`` (for example
         ``ghcr.io`` or ``registry.example.com:5000``), never to any other
-        registry. ``display_name`` is as for ``from_registry``.
+        registry.
         """
         if not isinstance(directory_path, (str, Path)):
             raise InvalidRequestError("Dockerfile directory must be a path")
@@ -157,7 +151,6 @@ class Image:
                 "Dockerfile directory does not contain a Dockerfile (a regular "
                 f"file, not a link): {context_directory}"
             )
-        _validate_display_name(display_name)
         _validate_build_registry_auth(
             registry_host, registry_username, registry_password
         )
@@ -167,7 +160,6 @@ class Image:
             _registry_username=registry_username,
             _registry_password=registry_password,
             _context_directory=context_directory,
-            _display_name=display_name,
         )
 
     def __repr__(self) -> str:
@@ -230,20 +222,6 @@ def _validate_registry_credentials(username: object, password: object) -> None:
         or len(password.encode("utf-8")) > _MAX_REGISTRY_PASSWORD_BYTES
     ):
         raise InvalidRequestError("registry credentials exceed the size limit")
-
-
-def _validate_display_name(display_name: str | None) -> None:
-    if display_name is None:
-        return
-    if (
-        not isinstance(display_name, str)
-        or display_name != display_name.strip()
-        or len(display_name.encode("utf-8")) > 128
-        or any(character in display_name for character in "\x00\r\n")
-    ):
-        raise InvalidRequestError(
-            "display name must be trimmed, single-line, and at most 128 bytes"
-        )
 
 
 @dataclass(frozen=True)

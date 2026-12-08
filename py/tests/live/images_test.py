@@ -30,7 +30,7 @@ def _context(tmp_path: Path, marker: str) -> Path:
 
 def test_dockerfile_build_command_and_cache(make_sandbox, mode: str, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
     marker = uuid.uuid4().hex  # a recipe Thunder hasn't built yet
-    image = thunder.Image.from_dockerfile(_context(tmp_path, marker), display_name="sdk-live")
+    image = thunder.Image.from_dockerfile(_context(tmp_path, marker))
     sandbox = make_sandbox(mode, label="build", image=image)
     assert read_text(sandbox, "/opt/hello.txt") == marker
     assert not exists(sandbox, "/ignored.txt")
