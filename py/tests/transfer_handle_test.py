@@ -1,4 +1,5 @@
-"""Upload and download handles: ``Transfer`` and its progress."""
+"""Uploads and downloads: blocking, and in the background through a
+``Transfer`` and its progress."""
 
 from __future__ import annotations
 
@@ -57,7 +58,7 @@ class MeterTest(unittest.TestCase):
 
 
 class TransferTest(unittest.TestCase):
-    """Through the blocking API, as a caller uses it."""
+    """Through the public API, as a caller uses it."""
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -72,7 +73,60 @@ class TransferTest(unittest.TestCase):
         """The channel's upload runs ``transfer(request)``."""
         self.channel.upload = mock.Mock(side_effect=transfer)
 
-    def test_upload_returns_at_once_and_wait_gives_the_path(self) -> None:
+    def test_upload_returns_the_path_once_the_copy_has_finished(self) -> None:
+        finished = threading.Event()
+
+        async def transfer(request: Any) -> TransferResult:
+            await asyncio.sleep(0.05)
+            finished.set()
+            return TransferResult("/dst/data")
+
+        self.uploading(transfer)
+        self.assertEqual(self.sandbox.filesystem.upload(self.source, "/dst"), "/dst/data")
+        self.assertTrue(finished.is_set())
+
+    def test_upload_raises_a_failure(self) -> None:
+        async def transfer(request: Any) -> TransferResult:
+            raise SandboxFailedError("disk full")
+
+        self.uploading(transfer)
+        with self.assertRaisesRegex(SandboxFailedError, "disk full"):
+            self.sandbox.filesystem.upload(self.source, "/dst")
+
+    def test_download_returns_the_path_once_the_copy_has_finished(self) -> None:
+        async def transfer(request: Any) -> TransferResult:
+            await asyncio.sleep(0.05)
+            return TransferResult(str(request.local_path))
+
+        self.channel.download = mock.Mock(side_effect=transfer)
+        self.assertEqual(self.sandbox.filesystem.download("/src", "out"), "out")
+
+    def test_cancelling_upload_async_cancels_the_copy(self) -> None:
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        async def transfer(request: Any) -> TransferResult:
+            started.set()
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return TransferResult("/dst/data")
+
+        self.uploading(transfer)
+
+        async def run() -> None:
+            task = asyncio.ensure_future(self.sandbox.filesystem.upload_async(self.source, "/dst"))
+            await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(run())
+        self.assertTrue(cancelled.wait(5))
+
+    def test_start_upload_returns_at_once_and_wait_gives_the_path(self) -> None:
         release = threading.Event()
 
         async def transfer(request: Any) -> TransferResult:
@@ -82,18 +136,18 @@ class TransferTest(unittest.TestCase):
             return TransferResult("/dst/data")
 
         self.uploading(transfer)
-        handle = self.sandbox.filesystem.upload(self.source, "/dst")
+        handle = self.sandbox.filesystem.start_upload(self.source, "/dst")
         self.assertIsInstance(handle, thunder.Transfer)
         self.assertIn(handle.progress.phase, (Phase.PREPARING, Phase.TRANSFERRING))
         release.set()
         self.assertEqual(handle.wait(), "/dst/data")
         self.assertEqual(handle.progress, Progress(Phase.DONE, 10, 10))
 
-    def test_a_bad_argument_raises_from_upload(self) -> None:
+    def test_a_bad_argument_raises_from_start_upload(self) -> None:
         self.channel.check_upload = mock.Mock(side_effect=InvalidRequestError("no such source"))
         self.channel.upload = mock.Mock()
         with self.assertRaisesRegex(InvalidRequestError, "no such source"):
-            self.sandbox.filesystem.upload(self.source, "/dst")
+            self.sandbox.filesystem.start_upload(self.source, "/dst")
         self.channel.upload.assert_not_called()
 
     def test_a_failure_is_raised_by_wait(self) -> None:
@@ -101,7 +155,7 @@ class TransferTest(unittest.TestCase):
             raise SandboxFailedError("disk full")
 
         self.uploading(transfer)
-        handle = self.sandbox.filesystem.upload(self.source, "/dst")
+        handle = self.sandbox.filesystem.start_upload(self.source, "/dst")
         with self.assertRaisesRegex(SandboxFailedError, "disk full"):
             handle.wait()
         self.assertIs(handle.progress.phase, Phase.FAILED)
@@ -117,7 +171,7 @@ class TransferTest(unittest.TestCase):
             return TransferResult("/dst/data")
 
         self.uploading(transfer)
-        handle = self.sandbox.filesystem.upload(self.source, "/dst")
+        handle = self.sandbox.filesystem.start_upload(self.source, "/dst")
         with self.assertRaisesRegex(SandboxTimeoutError, "did not finish within 0.05 seconds"):
             handle.wait(timeout_sec=0.05)
         release.set()
@@ -128,7 +182,7 @@ class TransferTest(unittest.TestCase):
             raise SandboxTimeoutError("upload to sandbox sbx-1 did not finish within 1 seconds")
 
         self.uploading(transfer)
-        handle = self.sandbox.filesystem.upload(self.source, "/dst", timeout_sec=1)
+        handle = self.sandbox.filesystem.start_upload(self.source, "/dst", timeout_sec=1)
         with self.assertRaisesRegex(SandboxTimeoutError, "within 1 seconds"):
             handle.wait(timeout_sec=5)
 
@@ -145,18 +199,18 @@ class TransferTest(unittest.TestCase):
 
         self.uploading(transfer)
         with self.assertNoLogs("asyncio"):
-            self.sandbox.filesystem.upload(self.source, "/dst")
+            self.sandbox.filesystem.start_upload(self.source, "/dst")
             gc.collect()
             self.assertTrue(finished.wait(5))
             time.sleep(0.05)
             gc.collect()
 
-    def test_download_returns_a_transfer_too(self) -> None:
+    def test_start_download_returns_a_transfer_too(self) -> None:
         async def transfer(request: Any) -> TransferResult:
             return TransferResult(str(request.local_path))
 
         self.channel.download = mock.Mock(side_effect=transfer)
-        handle = self.sandbox.filesystem.download("/src", "out")
+        handle = self.sandbox.filesystem.start_download("/src", "out")
         self.assertEqual(handle.wait(), "out")
         self.channel.check_download.assert_called_once()
 
@@ -167,7 +221,7 @@ class TransferTest(unittest.TestCase):
         self.uploading(transfer)
 
         async def run() -> str:
-            handle = await self.sandbox.filesystem.upload_async(self.source, "/dst")
+            handle = await self.sandbox.filesystem.start_upload_async(self.source, "/dst")
             return await handle.wait_async()
 
         self.assertEqual(asyncio.run(run()), "/dst/data")

@@ -45,7 +45,7 @@ USER_AGENT = f"thunder-python-sdk/{__version__}"
 # The framework a client is used through, sent with every sandbox it creates
 # so Thunder can tell which frameworks and SDK versions are in use. A
 # wrapper passes its own name.
-DEFAULT_SOURCE = "sdk"
+DEFAULT_SOURCE = "Thunder-Compute/thunder-sandbox"
 # The API refuses a longer source.
 MAX_SOURCE_LENGTH = 64
 
@@ -72,6 +72,9 @@ BUSY_RETRY_MAX_WAIT_SECONDS = 10.0
 # this: every create waiting on one polls, against one rate limit for the
 # whole organization.
 IMAGE_POLL_MAX_DELAY_SECONDS = 5.0
+# A build context upload attempt that connects or answers no faster than
+# this is cut off and retried while its presigned URL is still valid.
+UPLOAD_STALL_SECONDS = 120.0
 # How long polling a snapshot may keep failing before its error is raised.
 IMAGE_POLL_OUTAGE_SECONDS = 120.0
 
@@ -202,8 +205,9 @@ class Client:
 
     def __init__(self, config: ClientConfig | None = None, *, source: str = DEFAULT_SOURCE) -> None:
         """``source`` names the framework the client is used through, for
-        Thunder's analytics only: ``"sdk"`` by default, and a wrapper's own
-        name when a wrapper makes the client. Non-empty, at most 64
+        Thunder's analytics only: ``"Thunder-Compute/thunder-sandbox"`` by
+        default, and a wrapper's own name when a wrapper makes the client,
+        such as its repository's ``owner/name``. Non-empty, at most 64
         characters."""
         if not isinstance(source, str) or not source or len(source) > MAX_SOURCE_LENGTH:
             raise InvalidRequestError(
@@ -261,7 +265,7 @@ class Client:
     def default() -> "Client":
         """The shared client, used by every call made without a ``client``.
 
-        Made from the CLI's credentials with source ``"sdk"`` on first use,
+        Made from the CLI's credentials with the default source on first use,
         unless ``from_cli(..., singleton=True)`` made it first. It is made
         again after it is closed, or in a forked child, and closed when the
         interpreter exits.
@@ -624,7 +628,13 @@ class Client:
                         data=archive_chunks(),
                         headers=request_headers,
                         skip_auto_headers=["Content-Type"],
-                        timeout=aiohttp.ClientTimeout(total=max(60.0, deadline - time.time())),
+                        # A stalled attempt is cut off and retried while the
+                        # URL is still valid, rather than holding it to expiry.
+                        timeout=aiohttp.ClientTimeout(
+                            total=max(60.0, deadline - time.time()),
+                            sock_connect=UPLOAD_STALL_SECONDS,
+                            sock_read=UPLOAD_STALL_SECONDS,
+                        ),
                     ) as response:
                         if response.status < 300:
                             return
@@ -636,11 +646,12 @@ class Client:
                             )
                 except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
                     pass
-                if time.time() + delay >= deadline:
+                remaining = deadline - time.time()
+                if remaining <= 1.0:
                     raise SandboxTimeoutError(
                         "the build context upload did not finish before it expired"
                     )
-                await asyncio.sleep(delay)
+                await asyncio.sleep(min(delay, remaining - 1.0))
                 delay = min(30.0, delay * 2.0)
 
     async def _resolve_snapshot(self, snapshot_id: str, workspace_id: str) -> str:

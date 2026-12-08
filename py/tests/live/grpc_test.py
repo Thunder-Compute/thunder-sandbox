@@ -117,12 +117,12 @@ def test_large_streams(vm: thunder.Sandbox, tmp_path: Path) -> None:
     data = os.urandom(100 * MIB)
     (tmp_path / "big.bin").write_bytes(data)
     started = time.monotonic()
-    upload = vm.filesystem.upload(tmp_path / "big.bin", "/tmp/big.bin")
+    upload = vm.filesystem.start_upload(tmp_path / "big.bin", "/tmp/big.bin")
     seen = _progress_until_done(upload)
     up = time.monotonic() - started
     _check_progress(seen, at_least=100 * MIB)
     started = time.monotonic()
-    download = vm.filesystem.download("/tmp/big.bin", tmp_path / "back.bin")
+    download = vm.filesystem.start_download("/tmp/big.bin", tmp_path / "back.bin")
     seen = _progress_until_done(download)
     down = time.monotonic() - started
     _check_progress(seen, at_least=100 * MIB)
