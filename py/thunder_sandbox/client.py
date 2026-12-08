@@ -609,7 +609,14 @@ class Client:
             deadline = parse_time(expires_at).timestamp()
         except ValueError as error:
             raise ConnectionError("Thunder returned an invalid build context upload") from error
-        request_headers = {str(key): str(value) for key, value in headers.items()}
+        # Header names are case-insensitive on the wire, but a dict is not.
+        # A signed "content-length" left in place would be sent again beside
+        # Content-Length, which object storage rejects.
+        request_headers = {
+            str(key): str(value)
+            for key, value in headers.items()
+            if str(key).lower() != "content-length"
+        }
         request_headers["Content-Length"] = str(context.archive_bytes)
 
         async def archive_chunks() -> AsyncGenerator[bytes, None]:
@@ -622,10 +629,14 @@ class Client:
         delay = 1.0
         async with aiohttp.ClientSession() as session:
             while True:
+                # aiohttp does not close an async generator it stops reading,
+                # so close it here: the archive would otherwise stay open
+                # across retries, and unlink would fail on Windows.
+                chunks = archive_chunks()
                 try:
                     async with session.put(
                         url,
-                        data=archive_chunks(),
+                        data=chunks,
                         headers=request_headers,
                         skip_auto_headers=["Content-Type"],
                         # A stalled attempt is cut off and retried while the
@@ -646,6 +657,8 @@ class Client:
                             )
                 except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
                     pass
+                finally:
+                    await chunks.aclose()
                 remaining = deadline - time.time()
                 if remaining <= 1.0:
                     raise SandboxTimeoutError(
