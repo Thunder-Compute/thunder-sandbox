@@ -159,13 +159,14 @@ except thunder.ImageBuildError as e:
         print(e.step, e.exit_code)  # "[4/7] RUN pip install foo", 1
         print(e.log)                # the last lines of that step's output
     else:                       # Thunder failed to build it: create again
-        print(e.code)
+        print(e.build_failure.code) # for example "INTERNAL_ERROR"
 ```
 
 `e.cause` is `"user"` when the image is at fault (a Dockerfile step that failed,
 an image that doesn't exist or can't be pulled, one that can't boot) and
-`"platform"` when Thunder failed to build it; `e.code` is Thunder's code for the
-failure. To inspect instead of catching, read `sandbox.build_failure` (a
+`"platform"` when Thunder failed to build it; `e.build_failure.code` is
+Thunder's code for the failure (`e.code`, as on any `SandboxFailedError`, is the
+sandbox's: `sandbox_image_build_failed`). To inspect instead of catching, read `sandbox.build_failure` (a
 `thunder.BuildFailure` with the same fields, or None) after `sandbox.refresh()`.
 
 ### The image's command
