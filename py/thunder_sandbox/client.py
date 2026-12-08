@@ -9,7 +9,7 @@ import os
 import threading
 import time
 from collections.abc import AsyncGenerator, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 from urllib.parse import quote
 
 import aiohttp
@@ -609,23 +609,30 @@ class Client:
             deadline = parse_time(expires_at).timestamp()
         except ValueError as error:
             raise ConnectionError("Thunder returned an invalid build context upload") from error
-        request_headers = {str(key): str(value) for key, value in headers.items()}
+        # The length is the archive's, whatever the signed headers spell it as.
+        request_headers = {
+            str(key): str(value)
+            for key, value in headers.items()
+            if str(key).lower() != "content-length"
+        }
         request_headers["Content-Length"] = str(context.archive_bytes)
 
-        async def archive_chunks() -> AsyncGenerator[bytes, None]:
+        async def archive_chunks(archive: BinaryIO) -> AsyncGenerator[bytes, None]:
             # A plain byte stream: a file object would make aiohttp add a
             # Content-Disposition (and Content-Type) the URL was not signed for.
-            with context.archive_path.open("rb") as archive:
-                while chunk := await asyncio.to_thread(archive.read, 1 << 20):
-                    yield chunk
+            while chunk := await asyncio.to_thread(archive.read, 1 << 20):
+                yield chunk
 
         delay = 1.0
         async with aiohttp.ClientSession() as session:
             while True:
+                # Opened for each attempt and closed after it, so one cut off
+                # mid-stream does not leave the archive open.
+                archive = context.archive_path.open("rb")
                 try:
                     async with session.put(
                         url,
-                        data=archive_chunks(),
+                        data=archive_chunks(archive),
                         headers=request_headers,
                         skip_auto_headers=["Content-Type"],
                         # A stalled attempt is cut off and retried while the
@@ -646,6 +653,8 @@ class Client:
                             )
                 except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
                     pass
+                finally:
+                    archive.close()
                 remaining = deadline - time.time()
                 if remaining <= 1.0:
                     raise SandboxTimeoutError(
