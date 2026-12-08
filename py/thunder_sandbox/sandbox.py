@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import random
+import re
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -126,6 +127,7 @@ class Sandbox:
         gpu_count: int = 0,
         timing_sensitive: bool = False,
         queue: bool = False,
+        region: str | None = None,
         block_network: bool = False,
         outbound_cidr_allowlist: Sequence[str] | None = None,
         outbound_domain_allowlist: Sequence[str] | None = None,
@@ -146,7 +148,7 @@ class Sandbox:
             restart=restart, name=name, env=env, timeout_sec=timeout_sec,
             cpu=cpu, memory_gib=memory_gib, storage_gib=storage_gib,
             gpu_type=gpu_type, gpu_count=gpu_count,
-            timing_sensitive=timing_sensitive, queue=queue,
+            timing_sensitive=timing_sensitive, queue=queue, region=region,
             block_network=block_network,
             outbound_cidr_allowlist=outbound_cidr_allowlist,
             outbound_domain_allowlist=outbound_domain_allowlist,
@@ -178,6 +180,7 @@ class Sandbox:
             "client_capabilities": {"proxy_jump": True},
             **resolved_client._start_attribution(),
             **({"queue": True} if queue else {}),
+            **({"region": region} if region is not None else {}),
             **workspace_scope(workspace_id),
             "spec": spec,
             "env": dict(env or {}),
@@ -240,6 +243,7 @@ class Sandbox:
         gpu_count: int = 0,
         timing_sensitive: bool = False,
         queue: bool = False,
+        region: str | None = None,
         block_network: bool = False,
         outbound_cidr_allowlist: Sequence[str] | None = None,
         outbound_domain_allowlist: Sequence[str] | None = None,
@@ -293,6 +297,13 @@ class Sandbox:
           Where Thunder doesn't offer it, the API refuses it.
         - ``queue``: wait for capacity without a scheduling timeout. It also
           admits the image build without a capacity check.
+        - ``region``: where the sandbox may run: a region such as
+          ``"us-east"``, ``"us-central"`` or ``"eu-west"`` (AWS's region
+          names without the number), or a prefix such as ``"us"``, ``"eu"``
+          or ``"ap"`` for any region that starts with it. A location, not a
+          data-residency guarantee. Default None: any region. The API
+          refuses a region it doesn't know, and raises ``CapacityError``
+          when the region has no room.
         - ``block_network``, ``outbound_cidr_allowlist``,
           ``outbound_domain_allowlist``: the outbound policy, exactly as
           ``network.update_policy`` takes it.
@@ -323,6 +334,7 @@ class Sandbox:
             gpu_count=gpu_count,
             timing_sensitive=timing_sensitive,
             queue=queue,
+            region=region,
             block_network=block_network,
             outbound_cidr_allowlist=outbound_cidr_allowlist,
             outbound_domain_allowlist=outbound_domain_allowlist,
@@ -566,6 +578,12 @@ class Sandbox:
     def workspace_id(self) -> str:
         """The workspace it belongs to: ``main`` or a ``ws-`` ID."""
         return self._info.workspace_id
+
+    @property
+    def region(self) -> str | None:
+        """The region it was asked to run in, as ``create`` gave it; None
+        for any region."""
+        return self._info.region
 
     @property
     def queued(self) -> bool:
@@ -1299,6 +1317,7 @@ def _validate_create(
     gpu_count: int,
     timing_sensitive: bool,
     queue: bool,
+    region: str | None,
     block_network: bool,
     outbound_cidr_allowlist: Sequence[str] | None,
     outbound_domain_allowlist: Sequence[str] | None,
@@ -1361,12 +1380,23 @@ def _validate_create(
             raise InvalidRequestError(f"{label} must be a boolean")
     if timing_sensitive and image is None:
         raise InvalidRequestError("timing_sensitive requires an image")
+    if region is not None and (
+        not isinstance(region, str) or not _REGION.fullmatch(region.strip().lower())
+    ):
+        # The API knows which regions exist; this catches only what can't be
+        # one, such as an AWS name with its number, before an image is built.
+        raise InvalidRequestError(
+            f"region must be a region such as 'us-east' or a prefix such as 'us', not {region!r}"
+        )
     _validate_network_policy_options(
         block_network=block_network,
         outbound_cidr_allowlist=outbound_cidr_allowlist,
         outbound_domain_allowlist=outbound_domain_allowlist,
     )
     return restart
+
+
+_REGION = re.compile(r"[a-z]{2}(-[a-z]+)?")
 
 
 def _command_fields(
@@ -1710,6 +1740,7 @@ def _info_from_response(response: dict[str, Any]) -> SandboxInfo:
             response.get("desired_network_policy_generation")
         ),
         queued=response.get("queued") is True,
+        region=str(response["region"]) if response.get("region") else None,
         workspace_id=workspace_id,
         created_at=_datetime(response.get("created_at")),
         expires_at=_datetime(response.get("expires_at"), optional=True),

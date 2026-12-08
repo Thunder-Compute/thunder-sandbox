@@ -192,6 +192,8 @@ class SandboxInfo:
     failure: str | None = None
     image_id: str | None = None
     queued: bool = False
+    # The region create asked for (a region or a prefix); None for any.
+    region: str | None = None
     workspace_id: str = MAIN_WORKSPACE_ID
     stopped_at: datetime | None = None
     ready_at: datetime | None = None
