@@ -72,6 +72,9 @@ BUSY_RETRY_MAX_WAIT_SECONDS = 10.0
 # this: every create waiting on one polls, against one rate limit for the
 # whole organization.
 IMAGE_POLL_MAX_DELAY_SECONDS = 5.0
+# A build context upload attempt that connects or answers no faster than
+# this is cut off and retried while its presigned URL is still valid.
+UPLOAD_STALL_SECONDS = 120.0
 # How long polling a snapshot may keep failing before its error is raised.
 IMAGE_POLL_OUTAGE_SECONDS = 120.0
 
@@ -625,7 +628,13 @@ class Client:
                         data=archive_chunks(),
                         headers=request_headers,
                         skip_auto_headers=["Content-Type"],
-                        timeout=aiohttp.ClientTimeout(total=max(60.0, deadline - time.time())),
+                        # A stalled attempt is cut off and retried while the
+                        # URL is still valid, rather than holding it to expiry.
+                        timeout=aiohttp.ClientTimeout(
+                            total=max(60.0, deadline - time.time()),
+                            sock_connect=UPLOAD_STALL_SECONDS,
+                            sock_read=UPLOAD_STALL_SECONDS,
+                        ),
                     ) as response:
                         if response.status < 300:
                             return
@@ -637,11 +646,12 @@ class Client:
                             )
                 except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
                     pass
-                if time.time() + delay >= deadline:
+                remaining = deadline - time.time()
+                if remaining <= 1.0:
                     raise SandboxTimeoutError(
                         "the build context upload did not finish before it expired"
                     )
-                await asyncio.sleep(delay)
+                await asyncio.sleep(min(delay, remaining - 1.0))
                 delay = min(30.0, delay * 2.0)
 
     async def _resolve_snapshot(self, snapshot_id: str, workspace_id: str) -> str:

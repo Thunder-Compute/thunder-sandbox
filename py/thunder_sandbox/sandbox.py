@@ -988,6 +988,10 @@ class Sandbox:
         # image's configuration once it is built.
         if self.status == SandboxStatus.BUILDING:
             await self._wait_until_built()
+            if self.status == SandboxStatus.FAILED:
+                # A failed build leaves no command: say why, as the other
+                # calls do, rather than report an image without one.
+                self._raise_unless_ready()
         info = self._info
         if info.restart is None or not (info.entrypoint or info.cmd):
             return None
