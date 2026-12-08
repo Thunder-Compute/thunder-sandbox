@@ -1666,9 +1666,9 @@ async def _stop_unwanted_sandbox(client: Client, sandbox_id: str) -> None:
 
     The API refuses to stop a sandbox still starting (409
     ``sandbox_not_ready``) unless it was queued, so wait, within
-    ``CREATE_CLEANUP_TIMEOUT_SECONDS``, for it to leave ``created`` and stop
-    it then. Otherwise it would run until its lifetime ends, or forever
-    without one."""
+    ``CREATE_CLEANUP_TIMEOUT_SECONDS``, for it to leave ``created`` (or
+    ``building``) and stop it then. Otherwise it would run until its
+    lifetime ends, or forever without one."""
     deadline = time.monotonic() + CREATE_CLEANUP_TIMEOUT_SECONDS
     delay = 1.0
     while True:
@@ -1697,7 +1697,7 @@ async def _stop_unwanted_sandbox(client: Client, sandbox_id: str) -> None:
             status = SandboxStatus(str(response.get("status", "created")))
             if status.terminal:
                 return
-            if status != SandboxStatus.CREATED:
+            if status not in (SandboxStatus.CREATED, SandboxStatus.BUILDING):
                 break
 
 
