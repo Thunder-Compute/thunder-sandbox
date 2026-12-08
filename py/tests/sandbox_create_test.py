@@ -157,7 +157,7 @@ class CreateTest(_ApiTest):
             timeout_sec=2**32 - 1,
             gpu_type=thunder.GPUType.H100,
             gpu_count=8,
-            outbound_cidr_allowlist=[" 10.1.2.3/8 ", "2001:db8::/32", "0.0.0.0/0"],
+            outbound_cidr_allowlist=[" 10.1.2.3/8 ", "0.0.0.0/0"],
             outbound_domain_allowlist=["Example.COM.", "*.x.io", "*", "-odd_label.io"],
         )
         body = self.start_body()
@@ -229,6 +229,8 @@ class CreateTest(_ApiTest):
             {"outbound_cidr_allowlist": ["10.0.0.0/255.0.0.0"]},
             {"outbound_cidr_allowlist": ["10.0.0.0/08"]},
             {"outbound_cidr_allowlist": ["fe80::1%eth0/64"]},
+            {"outbound_cidr_allowlist": ["2001:db8::/32"]},
+            {"outbound_cidr_allowlist": ["::ffff:10.0.0.0/104"]},
             {"outbound_cidr_allowlist": ["10.0.0.0/33"]},
             {"outbound_domain_allowlist": ["a..b"]},
             {"outbound_domain_allowlist": ["*.*.x.io"]},
