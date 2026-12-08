@@ -1407,8 +1407,9 @@ def _validate_network_policy_options(
 
 
 def _validate_cidr(entry: str) -> None:
-    """A CIDR as the API reads one: an address and a prefix length, with
-    surrounding spaces ignored and host bits allowed (the API masks them)."""
+    """An IPv4 CIDR as the API reads one: an address and a prefix length,
+    with surrounding spaces ignored and host bits allowed (the API masks
+    them). IPv6 isn't supported."""
     text = entry.strip()
     _, _, length = text.partition("/")
     try:
@@ -1420,10 +1421,10 @@ def _validate_cidr(entry: str) -> None:
             or "%" in text
         ):
             raise ValueError
-        ipaddress.ip_network(text, strict=False)
+        ipaddress.IPv4Network(text, strict=False)
     except ValueError:
         raise InvalidRequestError(
-            f"invalid outbound_cidr_allowlist entry {entry!r}: expected a CIDR such as 10.0.0.0/8"
+            f"invalid outbound_cidr_allowlist entry {entry!r}: expected an IPv4 CIDR such as 10.0.0.0/8"
         ) from None
 
 
