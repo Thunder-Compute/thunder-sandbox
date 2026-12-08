@@ -144,6 +144,43 @@ A private base image in a Dockerfile's `FROM` takes `registry_host`,
 that host. Credentials are never part of an image's identity, so the same
 recipe with different credentials is the same image.
 
+### When an image build fails
+
+A sandbox whose image fails to build ends `failed`, and `wait_until_ready()`
+(or any call that needs the sandbox ready) raises `thunder.ImageBuildError`, a
+`SandboxFailedError`. Its message alone says what failed and what to do; its
+attributes say the same for code:
+
+```python
+try:
+    sandbox.wait_until_ready()
+except thunder.ImageBuildError as e:
+    if e.user_error:            # the image is at fault: fix it, then create again
+        print(e.step, e.exit_code)  # "[4/7] RUN pip install foo", 1
+        print(e.log)                # the last lines of that step's output
+    elif e.platform_error:      # Thunder failed to build it: create again
+        print(e.build_failure.code) # for example "INTERNAL_ERROR"
+    else:                       # Thunder can't tell: read the error and decide
+        print(e.error)              # the build's error text
+        print(e.log)                # and its last output lines, if any
+```
+
+`e.cause` says whose fault it is:
+
+- `"user"`: the image is at fault, such as a Dockerfile step that failed or an
+  image that can't boot. Fix it and create the sandbox again.
+- `"platform"`: Thunder failed to build it. The image is fine; create the
+  sandbox again.
+- `"unknown"`: Thunder can't tell, such as a base image that couldn't be pulled
+  (a typo in its name, or its registry being down) or a `COPY` source that is
+  missing. `e.error` (and `e.log`, when there is one) says which: fix the image
+  if it points there, otherwise create the sandbox again.
+
+`e.build_failure.code` is Thunder's code for the failure (`e.code`, as on any
+`SandboxFailedError`, is the sandbox's: `sandbox_image_build_failed`). To
+inspect instead of catching, read `sandbox.build_failure` (a
+`thunder.BuildFailure` with the same fields, or None) after `sandbox.refresh()`.
+
 ### The image's command
 
 A sandbox runs its image's `ENTRYPOINT` and `CMD`, which `create` can override
@@ -370,6 +407,7 @@ Every error is a `thunder.ThunderError` with the API's `code`, the HTTP
 | `CapacityError` | No capacity for these resources now (`queue=True` waits instead) |
 | `RateLimitError`, `ServiceUnavailableError` | Thunder is busy; the SDK retries briefly where that is safe, then raises |
 | `SandboxFailedError`, `SandboxTimeoutError` | A sandbox or process failed, or a wait ran out |
+| `ImageBuildError` | The sandbox's image failed to build (a `SandboxFailedError`; see [When an image build fails](#when-an-image-build-fails)) |
 | `SnapshotFailedError` | A snapshot failed and can't be used |
 | `UnsupportedFeatureError` | The sandbox can't do this, such as a tunnel to one created before SDK 1.0 |
 

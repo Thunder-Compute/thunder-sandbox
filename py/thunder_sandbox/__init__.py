@@ -12,6 +12,7 @@ from ._common.exceptions import (
     CapacityError,
     ConflictError,
     ConnectionError,
+    ImageBuildError,
     InvalidRequestError,
     NotFoundError,
     RateLimitError,
@@ -24,6 +25,7 @@ from ._common.exceptions import (
     UnsupportedFeatureError,
 )
 from ._common.types import (
+    BuildFailure,
     GPUType,
     InternetAccess,
     NetworkPolicy,
@@ -48,9 +50,9 @@ from .snapshot import Snapshot, SnapshotFailedError, SnapshotStatus
 from ._version import __version__
 
 __all__ = [
-    "AccountError", "AuthenticationError", "CapacityError", "Client", "ClientConfig",
+    "AccountError", "AuthenticationError", "BuildFailure", "CapacityError", "Client", "ClientConfig",
     "ConflictError", "ConnectionError", "ExecState", "ExitReason", "Filesystem", "GPUType",
-    "Image", "ImageCommand", "InternetAccess", "InvalidRequestError", "Network", "NetworkPolicy",
+    "Image", "ImageBuildError", "ImageCommand", "InternetAccess", "InvalidRequestError", "Network", "NetworkPolicy",
     "NotFoundError", "Pricing", "Process", "RateLimitError", "Resources", "RestartPolicy",
     "RetryableError", "Sandbox", "SandboxError", "SandboxFailedError", "SandboxInfo",
     "SandboxStatus", "SandboxTimeoutError", "ServiceUnavailableError", "Snapshot",

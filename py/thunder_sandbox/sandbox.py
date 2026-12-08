@@ -28,6 +28,7 @@ import asyncssh
 from ._common.exceptions import (
     ConflictError,
     ConnectionError,
+    ImageBuildError,
     InvalidRequestError,
     NotFoundError,
     RateLimitError,
@@ -41,6 +42,7 @@ from ._common.exceptions import (
 from ._common.timestamps import parse_time
 from ._common.types import (
     MAIN_WORKSPACE_ID,
+    BuildFailure,
     GPUType,
     InternetAccess,
     NetworkPolicy,
@@ -279,8 +281,10 @@ class Sandbox:
           not fit Thunder's current capacity is refused, unless ``queue``.
           Sandboxes started from the same source share one build, and a
           Dockerfile's context is uploaded only when Thunder doesn't have that
-          exact context yet. A failed build fails the sandbox. The image is
-          listed in ``workspace``.
+          exact context yet. A failed build fails the sandbox, and
+          ``wait_until_ready`` (or any call that needs it ready) raises
+          ``ImageBuildError`` saying why. The image is listed in
+          ``workspace``.
           Default: Thunder's base Ubuntu image. To boot as a VM, the image
           runs its own systemd as PID 1, so it must be Debian, Ubuntu,
           Fedora, CentOS Stream, Rocky Linux, AlmaLinux, Arch Linux or
@@ -475,8 +479,13 @@ class Sandbox:
         """Wait for the sandbox to start, without checking application health.
 
         A sandbox still building its image waits for the build first, which
-        Thunder bounds and which fails the sandbox if it fails;
-        ``timeout_sec`` then applies to waiting for capacity and booting.
+        Thunder bounds; ``timeout_sec`` then applies to waiting for capacity
+        and booting. If the build fails, this raises ``ImageBuildError`` (a
+        ``SandboxFailedError``): its ``cause`` says whether the image is at
+        fault (``"user"``), Thunder is (``"platform"``) or Thunder cannot
+        tell (``"unknown"``); ``error`` is the build's error text, and for a
+        failed Dockerfile step ``step``, ``exit_code`` and ``log`` (the
+        step's last output lines) say how.
 
         A sandbox created from a snapshot (by this handle) first has its disk
         restored, which may take minutes: its wait gets that restore's budget
@@ -604,6 +613,13 @@ class Sandbox:
         """The ID of the image it runs, as the API reports it; None if it
         reports none."""
         return self._info.image_id
+
+    @property
+    def build_failure(self) -> BuildFailure | None:
+        """Why its image failed to build, if that is why it failed, as of the
+        last read (``refresh`` reads again); None otherwise. Calls that need
+        a ready sandbox raise it as ``ImageBuildError``."""
+        return self._info.build_failure
 
     @property
     def workspace_id(self) -> str:
@@ -1076,13 +1092,22 @@ class Sandbox:
         sandbox is ready: after a startup wait, or before choosing a
         channel."""
         if self.status != SandboxStatus.READY:
-            # A failed image build, among other failures, says why here.
+            self._raise_if_build_failed()
+            # Any other failure says why here.
             code, failure = self._info.failure_code, self._info.failure
             raise SandboxFailedError(
                 f"sandbox {self.id} is not ready (status: {self.status.value})"
                 + (f": [{code}] {failure}" if code and failure else f": {failure}" if failure else ""),
                 code=code or None,
             )
+
+    def _raise_if_build_failed(self) -> None:
+        """``ImageBuildError`` if the sandbox failed because its image failed
+        to build."""
+        build_failure = self._info.build_failure
+        if self.status == SandboxStatus.FAILED and build_failure is not None:
+            summary = self._info.failure or f"the image build failed ({build_failure.code or 'unknown error'})"
+            raise ImageBuildError(self.id, summary, build_failure, code=self._info.failure_code)
 
     async def _close_connection(self) -> None:
         # Dropped once closed, so a later call (on a stopped sandbox, or after
@@ -1300,6 +1325,7 @@ class Sandbox:
                 raise ConnectionError("Thunder returned a different sandbox during policy enforcement")
             self._info = _info_from_response(response)
             if self.status.terminal:
+                self._raise_if_build_failed()
                 raise SandboxFailedError(
                     f"sandbox {self.id} stopped before policy enforcement was confirmed "
                     f"(status: {self.status.value}): "
@@ -1640,9 +1666,9 @@ async def _stop_unwanted_sandbox(client: Client, sandbox_id: str) -> None:
 
     The API refuses to stop a sandbox still starting (409
     ``sandbox_not_ready``) unless it was queued, so wait, within
-    ``CREATE_CLEANUP_TIMEOUT_SECONDS``, for it to leave ``created`` and stop
-    it then. Otherwise it would run until its lifetime ends, or forever
-    without one."""
+    ``CREATE_CLEANUP_TIMEOUT_SECONDS``, for it to leave ``created`` (or
+    ``building``) and stop it then. Otherwise it would run until its
+    lifetime ends, or forever without one."""
     deadline = time.monotonic() + CREATE_CLEANUP_TIMEOUT_SECONDS
     delay = 1.0
     while True:
@@ -1671,7 +1697,7 @@ async def _stop_unwanted_sandbox(client: Client, sandbox_id: str) -> None:
             status = SandboxStatus(str(response.get("status", "created")))
             if status.terminal:
                 return
-            if status != SandboxStatus.CREATED:
+            if status not in (SandboxStatus.CREATED, SandboxStatus.BUILDING):
                 break
 
 
@@ -1819,8 +1845,36 @@ def _info_from_response(response: dict[str, Any]) -> SandboxInfo:
         cmd=_string_tuple(response.get("cmd")),
         workdir=str(response["workdir"]) if response.get("workdir") else None,
         restart=_restart_policy(response.get("restart")),
+        build_failure=_build_failure(response.get("build_failure")),
         _gateway_enabled=response.get("gatewayEnabled") is True,
         _ssh=_ssh_from_response(sandbox_id, response.get("ssh")),
+    )
+
+
+def _build_failure(value: object) -> BuildFailure | None:
+    """Why the sandbox's image failed to build, or None. Read tolerantly: a
+    field that is missing or of the wrong type reads as empty, and an API
+    without ``build_failure`` (or one that sends something else) reads as
+    None, so a failed sandbox is still reported, as a plain failure. A
+    missing or unrecognized cause reads as ``"unknown"``: without evidence
+    the image is neither blamed nor cleared."""
+    if not isinstance(value, dict):
+        return None
+
+    def text(key: str) -> str:
+        field_value = value.get(key)
+        return field_value if isinstance(field_value, str) else ""
+
+    exit_code = value.get("exit_code")
+    cause = text("cause")
+    return BuildFailure(
+        cause=cause if cause in ("user", "platform") else "unknown",
+        code=text("code"),
+        step=text("step"),
+        exit_code=exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
+        log=text("log"),
+        image_id=text("image_id"),
+        error=text("error"),
     )
 
 

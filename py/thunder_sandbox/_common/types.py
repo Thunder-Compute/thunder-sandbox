@@ -183,6 +183,49 @@ class _SSHEndpoint:
 
 
 @dataclass(frozen=True)
+class BuildFailure:
+    """Why the image a sandbox was created from failed to build.
+
+    ``cause`` is one of:
+
+    - ``"user"``: the image itself is at fault (a Dockerfile step that
+      failed, an image that cannot boot). Fix it and create the sandbox
+      again.
+    - ``"platform"``: Thunder failed to build it. The image is not at fault,
+      and creating the sandbox again may succeed.
+    - ``"unknown"``: Thunder cannot tell whose fault it is, for example a
+      base image that could not be pulled (a typo, or the registry being
+      down) or a ``COPY`` source that is missing. ``error`` says which.
+
+    ``code`` is Thunder's code for the failure (for example
+    ``BUILD_FAILED``) and ``error`` the build's error text. For a failed
+    Dockerfile step, ``step`` is the step as Docker shows it (``[4/7] RUN pip
+    install foo``), ``exit_code`` its exit code and ``log`` the last lines of
+    its output. Each is empty (``""`` or None) when Thunder has none.
+    """
+
+    cause: str
+    code: str
+    step: str = ""
+    exit_code: int | None = None
+    log: str = ""
+    image_id: str = ""
+    error: str = ""
+
+    @property
+    def user_error(self) -> bool:
+        """Whether the image is at fault, so it must change before a new
+        sandbox can be created from it."""
+        return self.cause == "user"
+
+    @property
+    def platform_error(self) -> bool:
+        """Whether Thunder is at fault, so creating the sandbox again may
+        succeed with the image unchanged."""
+        return self.cause == "platform"
+
+
+@dataclass(frozen=True)
 class SandboxInfo:
     id: str
     name: str
@@ -210,6 +253,8 @@ class SandboxInfo:
     cmd: tuple[str, ...] = ()
     workdir: str | None = None
     restart: RestartPolicy | None = None
+    # Set when the sandbox failed because its image failed to build.
+    build_failure: BuildFailure | None = None
     # The fields below are internal.
     # Where its SSH server is, for the channels that use it.
     _ssh: _SSHEndpoint | None = field(default=None, repr=False, compare=False)
