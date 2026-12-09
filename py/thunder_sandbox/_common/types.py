@@ -58,6 +58,7 @@ class RestartPolicy(str, Enum):
 class GPUType(str, Enum):
     NONE = "none"
     A6000 = "A6000"
+    L40 = "L40"
     A100 = "A100"       # NVIDIA A100 40 GiB
     A100XL = "A100XL"   # NVIDIA A100 80 GiB
     H100 = "H100"
@@ -292,8 +293,7 @@ class TransferProgress:
 
     The byte counts are of the transfer as sent, which packs what is copied
     with a little overhead, so they come out somewhat above the files' own
-    sizes. Both are None on sandboxes created before SDK 1.0, which report
-    only the phase.
+    sizes.
     """
 
     phase: TransferPhase

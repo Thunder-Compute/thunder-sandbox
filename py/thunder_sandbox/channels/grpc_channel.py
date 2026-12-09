@@ -154,6 +154,10 @@ OVERLOAD_FACTOR = 4.0
 LOAD_FLOOR_BYTES = 64 << 20
 # Bytes per message of an upload or of stdin: well under gRPC's 4 MiB default.
 CHUNK_BYTES = 1 << 20
+# The largest message the sandbox accepts: gRPC's default. A larger one is
+# refused as RESOURCE_EXHAUSTED, which also means a busy gateway, so it would
+# be retried in vain.
+MAX_REQUEST_BYTES = 4 << 20
 # A tunnel's bytes in flight per direction, unacknowledged, at most.
 TUNNEL_WINDOW_BYTES = 4 << 20
 # Bytes per TunnelData sent: small, so an interactive session's keystrokes
@@ -661,6 +665,12 @@ class GRPCChannel(ExecutionChannel):
 
     async def _exec(self, request: ExecRequest) -> ExecHandle:
         message = _exec_request(self._sandbox_id, request)
+        if (size := message.ByteSize()) > MAX_REQUEST_BYTES:
+            raise InvalidRequestError(
+                f"process {request.exec_id}'s command, environment and working "
+                f"directory take {size} bytes, over the {MAX_REQUEST_BYTES} a "
+                "request can carry: pass large data through stdin or a file"
+            )
         reply = await self._unary(
             f"start process {request.exec_id}",
             lambda c, md: c.sandbox.Exec(message, metadata=md),

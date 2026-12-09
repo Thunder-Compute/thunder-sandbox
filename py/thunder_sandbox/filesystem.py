@@ -125,9 +125,8 @@ class Filesystem:
 
     A relative sandbox path starts from ``/``, as ``exec``'s ``workdir``
     does (not from the sandbox's working directory, where ``exec`` starts by
-    default). On a sandbox created without an image before SDK 1.0, it starts
-    from the default user's home instead. Nothing is expanded: ``~/x`` means
-    ``/~/x``. Local paths are relative to this process's working directory.
+    default). Nothing is expanded: ``~/x`` means ``/~/x``. Local paths are
+    relative to this process's working directory.
 
     ``upload`` and ``download`` return once the copy has finished, and raise
     if it failed. ``start_upload`` and ``start_download`` return a
