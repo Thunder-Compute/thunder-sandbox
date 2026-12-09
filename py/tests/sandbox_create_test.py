@@ -89,13 +89,36 @@ class CreateTest(_ApiTest):
         self.assertEqual(body["sdkVersion"], __version__)
         self.assertEqual(body["source"], "tests")
         self.assertEqual(body["restart"], "no")
-        for absent in ("entrypoint", "cmd", "workdir", "image_id", "vm", "timing_sensitive", "region"):
+        for absent in ("entrypoint", "cmd", "workdir", "image_id", "vm", "timing_sensitive", "region", "cohort"):
             self.assertNotIn(absent, body)
         self.assertEqual(body["spec"], {"cpu_count": 4, "memory_gib": 32, "storage_gib": 50})
         self.assertEqual(body["lifetime"], {"enforce_ttl": True, "max_ttl_seconds": 300})
         self.assertEqual(body["network_policy"]["internet_access"], "open")
         self.assertEqual(sandbox.id, "sbx-1")
         self.assertIsNone(sandbox.region)
+        self.assertIsNone(sandbox.cohort)
+
+    async def test_a_cohort_is_timing_sensitive_and_reads_back_its_hardware_group(self) -> None:
+        self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING"}}]
+        self.sandbox.update(cohort="eval-42", hardware_group="g-1", timing_sensitive=True)
+        sandbox = await thunder.Sandbox.create_async(
+            image=thunder.Image.from_registry("python:3.12"), client=self.client, cohort="eval-42"
+        )
+        body = self.start_body()
+        self.assertEqual(body["cohort"], "eval-42")
+        self.assertIs(body["timing_sensitive"], True)
+        self.assertEqual(sandbox.cohort, "eval-42")
+        self.assertEqual(sandbox.hardware_group, "g-1")
+
+    async def test_a_cohort_an_api_without_cohorts_ignores_still_starts(self) -> None:
+        # An API from before cohorts places the sandbox anywhere and says so
+        # by reporting no cohort or hardware group.
+        self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING"}}]
+        sandbox = await thunder.Sandbox.create_async(
+            image=thunder.Image.from_registry("python:3.12"), client=self.client, cohort="eval-42"
+        )
+        self.assertIsNone(sandbox.hardware_group)
+        self.assertNotIn(("POST", "/sandboxes/sbx-1/stop"), [r[:2] for r in self.requests])
 
     async def test_region_is_sent_as_given_and_read_back(self) -> None:
         self.sandbox["region"] = ["us"]
@@ -301,6 +324,12 @@ class CreateTest(_ApiTest):
             {"region": ["us", "us-east-1"]},
             {"region": ["us", 1]},
             {"region": b"us"},
+            {"cohort": "eval-42"},  # without an image
+            {"cohort": ""},
+            {"cohort": "-eval"},
+            {"cohort": "eval run"},
+            {"cohort": "a" * 64},
+            {"cohort": 42},
             {"outbound_domain_allowlist": ["*.*.x.io"]},
             {"outbound_domain_allowlist": ["x*.io"]},
             {"outbound_domain_allowlist": ["a" * 64 + ".io"]},
