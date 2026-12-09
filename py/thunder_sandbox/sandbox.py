@@ -129,7 +129,7 @@ class Sandbox:
         gpu_count: int = 0,
         timing_sensitive: bool = False,
         queue: bool = False,
-        region: str | None = None,
+        region: str | Sequence[str] | None = None,
         block_network: bool = False,
         outbound_cidr_allowlist: Sequence[str] | None = None,
         outbound_domain_allowlist: Sequence[str] | None = None,
@@ -181,7 +181,11 @@ class Sandbox:
             "client_capabilities": {"proxy_jump": True},
             **resolved_client._start_attribution(),
             **({"queue": True} if queue else {}),
-            **({"region": region} if region is not None else {}),
+            **(
+                {"region": region if isinstance(region, str) else list(region)}
+                if region is not None
+                else {}
+            ),
             **workspace_scope(workspace_id),
             "spec": spec,
             "env": dict(env or {}),
@@ -261,7 +265,7 @@ class Sandbox:
         gpu_count: int = 0,
         timing_sensitive: bool = False,
         queue: bool = False,
-        region: str | None = None,
+        region: str | Sequence[str] | None = None,
         block_network: bool = False,
         outbound_cidr_allowlist: Sequence[str] | None = None,
         outbound_domain_allowlist: Sequence[str] | None = None,
@@ -326,13 +330,19 @@ class Sandbox:
           Where Thunder doesn't offer it, the API refuses it.
         - ``queue``: wait for capacity without a scheduling timeout. It also
           starts a sandbox whose image must be built without a capacity check.
-        - ``region``: where the sandbox may run: a region such as
-          ``"us-east"``, ``"us-central"`` or ``"eu-west"`` (AWS's region
-          names without the number), or a prefix such as ``"us"``, ``"eu"``
-          or ``"ap"`` for any region that starts with it. A location, not a
-          data-residency guarantee. Default None: any region. The API
-          refuses a region it doesn't know, and raises ``CapacityError``
-          when the region has no room.
+        - ``region``: where the sandbox may run: one region, or a list of
+          regions, any of which may host it. A region is broad (``"us"``,
+          ``"eu"`` for the European Economic Area, ``"ap"`` for
+          Asia-Pacific) or narrow: part of a broad region (``"us-east"``,
+          ``"us-central"``, ``"us-south"``, ``"us-west"``, ``"eu-west"``,
+          ``"eu-north"``, ``"eu-south"``, ``"ap-northeast"``,
+          ``"ap-southeast"``, ``"ap-south"``), a country (``"jp"``,
+          ``"kr"``, ``"au"``, ``"in"`` in Asia-Pacific; ``"uk"``, ``"ca"``,
+          ``"mx"``), or ``"me"`` (Middle East), ``"sa"`` (South America) or
+          ``"af"`` (Africa). A location, not a data-residency guarantee.
+          Default None: any region. The API refuses a region it doesn't
+          know, and raises ``CapacityError`` when none of the regions has
+          room.
         - ``block_network``, ``outbound_cidr_allowlist``,
           ``outbound_domain_allowlist``: the outbound policy, exactly as
           ``network.update_policy`` takes it.
@@ -586,11 +596,24 @@ class Sandbox:
                     code="pricing_unavailable",
                 )
             total += resources.gpu_count * pricing.gpu[resources.gpu_type]
+        if self._info.timing_sensitive:
+            total *= pricing.timing_sensitive_multiplier
+        # Independent of timing sensitivity: one broad region among the
+        # regions asked for makes the sandbox broad; only narrow ones, narrow.
+        if self._info.region:
+            broad = any(region.strip().lower() in _BROAD_REGIONS for region in self._info.region)
+            total *= pricing.broad_region_multiplier if broad else pricing.narrow_region_multiplier
         # Published rates are per hour.
         return total / 3600
 
     def get_price_per_second(self) -> float:
-        """The sandbox's resources' aggregate USD/second at current rates."""
+        """The sandbox's resources' aggregate USD/second at current rates.
+
+        A timing-sensitive sandbox's rate is multiplied by the timing-sensitive
+        multiplier. Independently, a sandbox that asked for regions has its
+        rate multiplied by the broad-region multiplier if any of them is broad
+        (``us``, ``eu`` or ``ap``), else by the narrow-region multiplier. A
+        sandbox with no region has no region multiplier."""
         return bridge().run(self.get_price_per_second_async())
 
     # ------------------------------------------------------------ state
@@ -629,9 +652,9 @@ class Sandbox:
         return self._info.workspace_id
 
     @property
-    def region(self) -> str | None:
-        """The region it was asked to run in, as ``create`` gave it; None
-        for any region."""
+    def region(self) -> tuple[str, ...] | None:
+        """The regions it was asked to run in, any of which may host it:
+        lowercase, sorted, without repeats. None for any region."""
         return self._info.region
 
     @property
@@ -1404,7 +1427,7 @@ def _validate_create(
     gpu_count: int,
     timing_sensitive: bool,
     queue: bool,
-    region: str | None,
+    region: str | Sequence[str] | None,
     block_network: bool,
     outbound_cidr_allowlist: Sequence[str] | None,
     outbound_domain_allowlist: Sequence[str] | None,
@@ -1467,14 +1490,23 @@ def _validate_create(
             raise InvalidRequestError(f"{label} must be a boolean")
     if timing_sensitive and image is None:
         raise InvalidRequestError("timing_sensitive requires an image")
-    if region is not None and (
-        not isinstance(region, str) or not _REGION.fullmatch(region.strip().lower())
-    ):
-        # The API knows which regions exist; this catches only what can't be
-        # one, such as an AWS name with its number, before an image is built.
-        raise InvalidRequestError(
-            f"region must be a region such as 'us-east' or a prefix such as 'us', not {region!r}"
-        )
+    if region is not None:
+        regions = [region] if isinstance(region, str) else region
+        if (
+            isinstance(regions, bytes)
+            or not isinstance(regions, Sequence)
+            or not regions
+            or not all(
+                isinstance(one, str) and _REGION.fullmatch(one.strip().lower())
+                for one in regions
+            )
+        ):
+            # The API knows which regions exist; this catches only what can't
+            # be one, such as "us-east-1" or "", before the sandbox is started.
+            raise InvalidRequestError(
+                "region must be a region such as 'us', 'eu-west' or 'jp', or a "
+                f"non-empty list of them, not {region!r}"
+            )
     _validate_network_policy_options(
         block_network=block_network,
         outbound_cidr_allowlist=outbound_cidr_allowlist,
@@ -1484,6 +1516,15 @@ def _validate_create(
 
 
 _REGION = re.compile(r"[a-z]{2}(-[a-z]+)?")
+# The broad regions; every other region is narrow.
+_BROAD_REGIONS = frozenset({"us", "eu", "ap"})
+
+
+def _regions(value: object) -> tuple[str, ...] | None:
+    """The API's ``region``: a list, or one name from an API before lists."""
+    names = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    regions = tuple(str(name) for name in names if name)
+    return regions or None
 
 
 def _command_fields(
@@ -1827,7 +1868,7 @@ def _info_from_response(response: dict[str, Any]) -> SandboxInfo:
             response.get("desired_network_policy_generation")
         ),
         queued=response.get("queued") is True,
-        region=str(response["region"]) if response.get("region") else None,
+        region=_regions(response.get("region")),
         workspace_id=workspace_id,
         created_at=_datetime(response.get("created_at")),
         expires_at=_datetime(response.get("expires_at"), optional=True),

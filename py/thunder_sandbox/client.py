@@ -503,7 +503,9 @@ class Client:
         if not isinstance(rates, dict):
             raise ThunderError("invalid pricing catalog", code="invalid_pricing")
 
-        def rate(key: str) -> float:
+        def rate(key: str, default: float | None = None) -> float:
+            if default is not None and key not in rates:
+                return default
             value = rates.get(key)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ThunderError(f"invalid or missing rate: {key}", code="invalid_pricing")
@@ -525,12 +527,17 @@ class Client:
                 if gpu not in (GPUType.NONE, GPUType.UNKNOWN)
                 and f"sandbox_{gpu.value.lower()}" in rates
             },
+            timing_sensitive_multiplier=rate("sandbox_timing_sensitive_multiplier", 1.0),
+            broad_region_multiplier=rate("sandbox_broad_region_multiplier", 1.0),
+            narrow_region_multiplier=rate("sandbox_narrow_region_multiplier", 1.0),
         )
 
     def get_pricing(self) -> Pricing:
         """Fetch current USD/hour resource rates, subject to API-side caching.
 
         Memory and storage rates are per GiB. Unpublished GPU rates are omitted.
+        The timing-sensitive and region multipliers scale a sandbox's whole
+        rate (see ``Sandbox.get_price_per_second``); an unpublished one is 1.
         """
         return bridge().run(self.get_pricing_async())
 

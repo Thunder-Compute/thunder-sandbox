@@ -78,12 +78,21 @@ class GPUType(str, Enum):
 @dataclass(frozen=True)
 class Pricing:
     """USD per resource-hour: per vCPU, per GiB of storage, per GiB of memory,
-    and per GPU of each type."""
+    and per GPU of each type; and the multipliers that scale a sandbox's
+    whole rate. ``timing_sensitive_multiplier`` applies to a timing-sensitive
+    sandbox. ``broad_region_multiplier`` applies to a sandbox whose regions
+    include a broad one (``us``, ``eu`` or ``ap``), and
+    ``narrow_region_multiplier`` to one whose regions are all narrow. A
+    sandbox with no region has no region multiplier. A multiplier the API
+    doesn't publish is 1."""
 
     vcpu: float
     storage_gib: float
     memory_gib: float
     gpu: dict[GPUType, float]
+    timing_sensitive_multiplier: float = 1.0
+    broad_region_multiplier: float = 1.0
+    narrow_region_multiplier: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -239,8 +248,8 @@ class SandboxInfo:
     failure: str | None = None
     image_id: str | None = None
     queued: bool = False
-    # The region create asked for (a region or a prefix); None for any.
-    region: str | None = None
+    # The regions create asked for, any of which may host it; None for any.
+    region: tuple[str, ...] | None = None
     workspace_id: str = MAIN_WORKSPACE_ID
     stopped_at: datetime | None = None
     ready_at: datetime | None = None

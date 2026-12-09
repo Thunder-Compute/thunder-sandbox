@@ -108,7 +108,8 @@ sandbox = thunder.Sandbox.create(
   `refresh()` reads them again. `wait()` returns 0 once the sandbox has
   finished and 1 if it failed; `poll()` returns None while it is live.
 - **Pricing:** `sandbox.get_price_per_second()` is its resources' current rate
-  in USD; `thunder.Client.default().get_pricing()` returns the rates.
+  in USD, with the timing-sensitive and region multipliers applied;
+  `thunder.Client.default().get_pricing()` returns the rates and multipliers.
 
 If anything fails after Thunder accepted the sandbox, including cancellation,
 `create` stops it before raising.
@@ -274,15 +275,14 @@ transfer.wait()
 `bytes_total` is None until it is known: an upload knows it once the source is
 packed, and a download learns it partway through. The counts include a little
 packing overhead. They never go backwards when a lost connection is resumed,
-but start over if the sandbox has to begin a download again. Sandboxes created
-before SDK 1.0 report only the phase. A started transfer runs to the end whether or
-not anyone waits for it, unless this process exits first, and a failure
-nobody waits for is not reported; `wait(timeout_sec=...)` limits only the
-wait, while the `timeout_sec` given to the transfer bounds the transfer.
+but start over if the sandbox has to begin a download again. A started
+transfer runs to the end whether or not anyone waits for it, unless this
+process exits first, and a failure nobody waits for is not reported;
+`wait(timeout_sec=...)` limits only the wait, while the `timeout_sec` given to
+the transfer bounds the transfer.
 
-Relative sandbox paths, here and in `exec`'s `workdir`, start from `/` (on a
-sandbox created without an image before SDK 1.0, from the default user's home),
-and `~` isn't expanded. Uploads belong to root unless `user` and `group` say
+Relative sandbox paths, here and in `exec`'s `workdir`, start from `/`, and
+`~` isn't expanded. Uploads belong to root unless `user` and `group` say
 otherwise. Nothing changes at the
 destination until the whole transfer has arrived.
 
@@ -359,8 +359,7 @@ with sandbox.network.connect(8080) as tunnel:
 
 The connection rides out network failures between your machine and the
 sandbox for up to about four and a half minutes, delivering every byte once
-and in order; after that, reads and writes raise `ConnectionError`. Sandboxes
-created before SDK 1.0 don't support it and raise `UnsupportedFeatureError`.
+and in order; after that, reads and writes raise `ConnectionError`.
 
 ## Workspaces
 
@@ -409,7 +408,7 @@ Every error is a `thunder.ThunderError` with the API's `code`, the HTTP
 | `SandboxFailedError`, `SandboxTimeoutError` | A sandbox or process failed, or a wait ran out |
 | `ImageBuildError` | The sandbox's image failed to build (a `SandboxFailedError`; see [When an image build fails](#when-an-image-build-fails)) |
 | `SnapshotFailedError` | A snapshot failed and can't be used |
-| `UnsupportedFeatureError` | The sandbox can't do this, such as a tunnel to one created before SDK 1.0 |
+| `UnsupportedFeatureError` | Thunder doesn't support what was asked |
 
 ## Development
 

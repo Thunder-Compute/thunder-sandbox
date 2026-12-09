@@ -520,6 +520,9 @@ message GpuMetrics {
   double utilization_percent = 2;
   uint64 memory_used_bytes = 3;
   uint64 memory_total_bytes = 4;
+  // Percent of the driver's last sample period in which device memory was
+  // being read or written, 0 to 100. Gauge.
+  double memory_utilization_percent = 5;
 }
 
 // ============================================================ tunnels
