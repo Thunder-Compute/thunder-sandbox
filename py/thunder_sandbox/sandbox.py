@@ -156,6 +156,8 @@ class Sandbox:
             outbound_cidr_allowlist=outbound_cidr_allowlist,
             outbound_domain_allowlist=outbound_domain_allowlist,
         )
+        # A cohort exists to compare timings, so its sandboxes always are.
+        timing_sensitive = timing_sensitive or cohort is not None
         resolved_client = client or Client.default()
         workspace_id = await resolved_client._resolve_workspace(workspace)
         spec: dict[str, object] = {
@@ -287,7 +289,8 @@ class Sandbox:
         """Create a sandbox and return once Thunder has accepted it.
 
         It may still be starting, or queued: ``wait_until_ready`` waits.
-        Every sandbox boots its image as a VM, unless ``timing_sensitive``.
+        Every sandbox boots its image as a VM, unless ``timing_sensitive``
+        or in a ``cohort``.
 
         - ``image``: an ``Image`` recipe. The sandbox starts at once and, with
           status ``BUILDING``, counts against the sandbox limit while Thunder
@@ -303,7 +306,7 @@ class Sandbox:
           Default: Thunder's base Ubuntu image. To boot as a VM, the image
           runs its own systemd as PID 1, so it must be Debian, Ubuntu,
           Fedora, CentOS Stream, Rocky Linux, AlmaLinux, Arch Linux or
-          openSUSE; ``timing_sensitive`` runs any image.
+          openSUSE; ``timing_sensitive`` and ``cohort`` run any image.
         - ``entrypoint``, ``cmd``, ``workdir``: the image's command, overridden
           for this sandbox as ``docker run`` overrides it; Thunder merges
           them, and the image itself is unchanged. None (the default) keeps the
@@ -355,7 +358,9 @@ class Sandbox:
           know, and raises ``CapacityError`` when none of the regions has
           room.
         - ``cohort``: a name grouping sandboxes whose performance will be
-          compared. Every sandbox of an organization's cohort runs on
+          compared. They are timing-sensitive whatever ``timing_sensitive``
+          says (and so need ``image``), and every sandbox of an
+          organization's cohort runs on
           comparable hardware: the first one binds the cohort to a hardware
           group (the same CPU and GPU models, configured alike), and the
           binding holds while any of its sandboxes is live and for 10 minutes
@@ -1527,6 +1532,8 @@ def _validate_create(
             raise InvalidRequestError(f"{label} must be a boolean")
     if timing_sensitive and image is None:
         raise InvalidRequestError("timing_sensitive requires an image")
+    if cohort is not None and image is None:
+        raise InvalidRequestError("cohort requires an image: a cohort's sandboxes are timing-sensitive")
     if region is not None:
         regions = [region] if isinstance(region, str) else region
         if (

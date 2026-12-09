@@ -98,17 +98,25 @@ class CreateTest(_ApiTest):
         self.assertIsNone(sandbox.region)
         self.assertIsNone(sandbox.cohort)
 
-    async def test_a_cohort_is_sent_and_its_hardware_group_read_back(self) -> None:
-        self.sandbox.update(cohort="eval-42", hardware_group="g-1")
-        sandbox = await thunder.Sandbox.create_async(client=self.client, cohort="eval-42")
-        self.assertEqual(self.start_body()["cohort"], "eval-42")
+    async def test_a_cohort_is_timing_sensitive_and_reads_back_its_hardware_group(self) -> None:
+        self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING"}}]
+        self.sandbox.update(cohort="eval-42", hardware_group="g-1", timing_sensitive=True)
+        sandbox = await thunder.Sandbox.create_async(
+            image=thunder.Image.from_registry("python:3.12"), client=self.client, cohort="eval-42"
+        )
+        body = self.start_body()
+        self.assertEqual(body["cohort"], "eval-42")
+        self.assertIs(body["timing_sensitive"], True)
         self.assertEqual(sandbox.cohort, "eval-42")
         self.assertEqual(sandbox.hardware_group, "g-1")
 
     async def test_a_cohort_the_api_ignored_stops_the_sandbox(self) -> None:
         # An API from before cohorts places the sandbox anywhere.
+        self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING"}}]
         with self.assertRaises(thunder.SandboxFailedError):
-            await thunder.Sandbox.create_async(client=self.client, cohort="eval-42")
+            await thunder.Sandbox.create_async(
+                image=thunder.Image.from_registry("python:3.12"), client=self.client, cohort="eval-42"
+            )
         self.assertIn(("POST", "/sandboxes/sbx-1/stop"), [r[:2] for r in self.requests])
 
     async def test_region_is_sent_as_given_and_read_back(self) -> None:
@@ -315,6 +323,7 @@ class CreateTest(_ApiTest):
             {"region": ["us", "us-east-1"]},
             {"region": ["us", 1]},
             {"region": b"us"},
+            {"cohort": "eval-42"},  # without an image
             {"cohort": ""},
             {"cohort": "-eval"},
             {"cohort": "eval run"},
