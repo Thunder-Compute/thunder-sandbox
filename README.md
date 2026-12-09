@@ -112,7 +112,9 @@ sandbox = thunder.Sandbox.create(
   so their performance can be compared. Cohort sandboxes are always
   timing-sensitive, so they need an `image`. The first sandbox binds the cohort to
   a group, and the binding holds while any of its sandboxes is live and for 10
-  minutes after the last one ends. `sandbox.hardware_group` names the group.
+  minutes after the last one ends. `sandbox.hardware_group` names the group;
+  it is None where Thunder doesn't group hardware yet, and the sandbox may then
+  run on any hardware.
 
   ```python
   sandboxes = [

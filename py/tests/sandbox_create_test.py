@@ -110,14 +110,15 @@ class CreateTest(_ApiTest):
         self.assertEqual(sandbox.cohort, "eval-42")
         self.assertEqual(sandbox.hardware_group, "g-1")
 
-    async def test_a_cohort_the_api_ignored_stops_the_sandbox(self) -> None:
-        # An API from before cohorts places the sandbox anywhere.
+    async def test_a_cohort_an_api_without_cohorts_ignores_still_starts(self) -> None:
+        # An API from before cohorts places the sandbox anywhere and says so
+        # by reporting no cohort or hardware group.
         self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING"}}]
-        with self.assertRaises(thunder.SandboxFailedError):
-            await thunder.Sandbox.create_async(
-                image=thunder.Image.from_registry("python:3.12"), client=self.client, cohort="eval-42"
-            )
-        self.assertIn(("POST", "/sandboxes/sbx-1/stop"), [r[:2] for r in self.requests])
+        sandbox = await thunder.Sandbox.create_async(
+            image=thunder.Image.from_registry("python:3.12"), client=self.client, cohort="eval-42"
+        )
+        self.assertIsNone(sandbox.hardware_group)
+        self.assertNotIn(("POST", "/sandboxes/sbx-1/stop"), [r[:2] for r in self.requests])
 
     async def test_region_is_sent_as_given_and_read_back(self) -> None:
         self.sandbox["region"] = ["us"]

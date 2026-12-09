@@ -237,14 +237,6 @@ class Sandbox:
                     f"this Thunder API did not start the sandbox in workspace "
                     f"{workspace_id!r}; it may not support workspaces"
                 )
-            # An API from before cohorts ignores the field and places the
-            # sandbox anywhere, which would void the comparison the caller
-            # asked for. Stop it (below) instead.
-            if cohort is not None and sandbox.cohort != cohort:
-                raise SandboxFailedError(
-                    f"this Thunder API did not start the sandbox in cohort "
-                    f"{cohort!r}; it may not support cohorts"
-                )
             if image is not None and image._source == "snapshot":
                 sandbox._restore_budget_sec = _restore_budget_sec(
                     sandbox._info.resources.storage_gib
@@ -369,8 +361,9 @@ class Sandbox:
           no room, create raises ``CapacityError``, or with ``queue`` waits.
           1 to 63 letters, digits, ``.``, ``_`` or ``-``, starting and ending
           with a letter or digit. ``hardware_group`` reads the group. Default
-          None: any hardware. Where Thunder doesn't offer cohorts, create
-          raises without leaving the sandbox running.
+          None: any hardware. Where Thunder doesn't group hardware yet, the
+          name is ignored: the sandbox is still timing-sensitive, but may run
+          on any hardware, and ``hardware_group`` stays None.
         - ``block_network``, ``outbound_cidr_allowlist``,
           ``outbound_domain_allowlist``: the outbound policy, exactly as
           ``network.update_policy`` takes it.
