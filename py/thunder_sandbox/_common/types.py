@@ -250,6 +250,10 @@ class SandboxInfo:
     queued: bool = False
     # The regions create asked for, any of which may host it; None for any.
     region: tuple[str, ...] | None = None
+    # The cohort create named, and the hardware group Thunder bound it to once
+    # placed; None outside a cohort.
+    cohort: str | None = None
+    hardware_group: str | None = None
     workspace_id: str = MAIN_WORKSPACE_ID
     stopped_at: datetime | None = None
     ready_at: datetime | None = None

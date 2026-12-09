@@ -130,6 +130,7 @@ class Sandbox:
         timing_sensitive: bool = False,
         queue: bool = False,
         region: str | Sequence[str] | None = None,
+        cohort: str | None = None,
         block_network: bool = False,
         outbound_cidr_allowlist: Sequence[str] | None = None,
         outbound_domain_allowlist: Sequence[str] | None = None,
@@ -151,7 +152,7 @@ class Sandbox:
             cpu=cpu, memory_gib=memory_gib, storage_gib=storage_gib,
             gpu_type=gpu_type, gpu_count=gpu_count,
             timing_sensitive=timing_sensitive, queue=queue, region=region,
-            block_network=block_network,
+            cohort=cohort, block_network=block_network,
             outbound_cidr_allowlist=outbound_cidr_allowlist,
             outbound_domain_allowlist=outbound_domain_allowlist,
         )
@@ -199,6 +200,7 @@ class Sandbox:
                 "domain_allowlist": domains,
             },
             **({"timing_sensitive": True} if timing_sensitive else {}),
+            **({"cohort": cohort} if cohort is not None else {}),
             **({"gatedFeatures": dict(_gated_features)} if _gated_features is not None else {}),
             **({"name": name} if name is not None else {}),
             **({"build": build} if build is not None else {}),
@@ -233,6 +235,14 @@ class Sandbox:
                     f"this Thunder API did not start the sandbox in workspace "
                     f"{workspace_id!r}; it may not support workspaces"
                 )
+            # An API from before cohorts ignores the field and places the
+            # sandbox anywhere, which would void the comparison the caller
+            # asked for. Stop it (below) instead.
+            if cohort is not None and sandbox.cohort != cohort:
+                raise SandboxFailedError(
+                    f"this Thunder API did not start the sandbox in cohort "
+                    f"{cohort!r}; it may not support cohorts"
+                )
             if image is not None and image._source == "snapshot":
                 sandbox._restore_budget_sec = _restore_budget_sec(
                     sandbox._info.resources.storage_gib
@@ -266,6 +276,7 @@ class Sandbox:
         timing_sensitive: bool = False,
         queue: bool = False,
         region: str | Sequence[str] | None = None,
+        cohort: str | None = None,
         block_network: bool = False,
         outbound_cidr_allowlist: Sequence[str] | None = None,
         outbound_domain_allowlist: Sequence[str] | None = None,
@@ -343,6 +354,18 @@ class Sandbox:
           Default None: any region. The API refuses a region it doesn't
           know, and raises ``CapacityError`` when none of the regions has
           room.
+        - ``cohort``: a name grouping sandboxes whose performance will be
+          compared. Every sandbox of an organization's cohort runs on
+          comparable hardware: the first one binds the cohort to a hardware
+          group (the same CPU and GPU models, configured alike), and the
+          binding holds while any of its sandboxes is live and for 10 minutes
+          after the last one ends; then the name is free to bind anew. A
+          cohort never moves to other hardware while bound: when its group has
+          no room, create raises ``CapacityError``, or with ``queue`` waits.
+          1 to 63 letters, digits, ``.``, ``_`` or ``-``, starting and ending
+          with a letter or digit. ``hardware_group`` reads the group. Default
+          None: any hardware. Where Thunder doesn't offer cohorts, create
+          raises without leaving the sandbox running.
         - ``block_network``, ``outbound_cidr_allowlist``,
           ``outbound_domain_allowlist``: the outbound policy, exactly as
           ``network.update_policy`` takes it.
@@ -374,6 +397,7 @@ class Sandbox:
             timing_sensitive=timing_sensitive,
             queue=queue,
             region=region,
+            cohort=cohort,
             block_network=block_network,
             outbound_cidr_allowlist=outbound_cidr_allowlist,
             outbound_domain_allowlist=outbound_domain_allowlist,
@@ -656,6 +680,18 @@ class Sandbox:
         """The regions it was asked to run in, any of which may host it:
         lowercase, sorted, without repeats. None for any region."""
         return self._info.region
+
+    @property
+    def cohort(self) -> str | None:
+        """The cohort it was created in, or None."""
+        return self._info.cohort
+
+    @property
+    def hardware_group(self) -> str | None:
+        """The hardware group its cohort is bound to, as last read: an opaque
+        name, the same for every sandbox of the cohort while the binding
+        holds. None outside a cohort, and until Thunder has placed it."""
+        return self._info.hardware_group
 
     @property
     def queued(self) -> bool:
@@ -1428,6 +1464,7 @@ def _validate_create(
     timing_sensitive: bool,
     queue: bool,
     region: str | Sequence[str] | None,
+    cohort: str | None,
     block_network: bool,
     outbound_cidr_allowlist: Sequence[str] | None,
     outbound_domain_allowlist: Sequence[str] | None,
@@ -1507,6 +1544,11 @@ def _validate_create(
                 "region must be a region such as 'us', 'eu-west' or 'jp', or a "
                 f"non-empty list of them, not {region!r}"
             )
+    if cohort is not None and (not isinstance(cohort, str) or not _COHORT.fullmatch(cohort)):
+        raise InvalidRequestError(
+            "cohort must be 1 to 63 letters, digits, '.', '_' or '-', starting "
+            f"and ending with a letter or digit, not {cohort!r}"
+        )
     _validate_network_policy_options(
         block_network=block_network,
         outbound_cidr_allowlist=outbound_cidr_allowlist,
@@ -1516,6 +1558,7 @@ def _validate_create(
 
 
 _REGION = re.compile(r"[a-z]{2}(-[a-z]+)?")
+_COHORT = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
 # The broad regions; every other region is narrow.
 _BROAD_REGIONS = frozenset({"us", "eu", "ap"})
 
@@ -1869,6 +1912,10 @@ def _info_from_response(response: dict[str, Any]) -> SandboxInfo:
         ),
         queued=response.get("queued") is True,
         region=_regions(response.get("region")),
+        cohort=str(response["cohort"]) if response.get("cohort") else None,
+        hardware_group=(
+            str(response["hardware_group"]) if response.get("hardware_group") else None
+        ),
         workspace_id=workspace_id,
         created_at=_datetime(response.get("created_at")),
         expires_at=_datetime(response.get("expires_at"), optional=True),

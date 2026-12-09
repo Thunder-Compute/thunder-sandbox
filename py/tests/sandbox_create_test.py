@@ -89,13 +89,27 @@ class CreateTest(_ApiTest):
         self.assertEqual(body["sdkVersion"], __version__)
         self.assertEqual(body["source"], "tests")
         self.assertEqual(body["restart"], "no")
-        for absent in ("entrypoint", "cmd", "workdir", "image_id", "vm", "timing_sensitive", "region"):
+        for absent in ("entrypoint", "cmd", "workdir", "image_id", "vm", "timing_sensitive", "region", "cohort"):
             self.assertNotIn(absent, body)
         self.assertEqual(body["spec"], {"cpu_count": 4, "memory_gib": 32, "storage_gib": 50})
         self.assertEqual(body["lifetime"], {"enforce_ttl": True, "max_ttl_seconds": 300})
         self.assertEqual(body["network_policy"]["internet_access"], "open")
         self.assertEqual(sandbox.id, "sbx-1")
         self.assertIsNone(sandbox.region)
+        self.assertIsNone(sandbox.cohort)
+
+    async def test_a_cohort_is_sent_and_its_hardware_group_read_back(self) -> None:
+        self.sandbox.update(cohort="eval-42", hardware_group="g-1")
+        sandbox = await thunder.Sandbox.create_async(client=self.client, cohort="eval-42")
+        self.assertEqual(self.start_body()["cohort"], "eval-42")
+        self.assertEqual(sandbox.cohort, "eval-42")
+        self.assertEqual(sandbox.hardware_group, "g-1")
+
+    async def test_a_cohort_the_api_ignored_stops_the_sandbox(self) -> None:
+        # An API from before cohorts places the sandbox anywhere.
+        with self.assertRaises(thunder.SandboxFailedError):
+            await thunder.Sandbox.create_async(client=self.client, cohort="eval-42")
+        self.assertIn(("POST", "/sandboxes/sbx-1/stop"), [r[:2] for r in self.requests])
 
     async def test_region_is_sent_as_given_and_read_back(self) -> None:
         self.sandbox["region"] = ["us"]
@@ -301,6 +315,11 @@ class CreateTest(_ApiTest):
             {"region": ["us", "us-east-1"]},
             {"region": ["us", 1]},
             {"region": b"us"},
+            {"cohort": ""},
+            {"cohort": "-eval"},
+            {"cohort": "eval run"},
+            {"cohort": "a" * 64},
+            {"cohort": 42},
             {"outbound_domain_allowlist": ["*.*.x.io"]},
             {"outbound_domain_allowlist": ["x*.io"]},
             {"outbound_domain_allowlist": ["a" * 64 + ".io"]},

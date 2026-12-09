@@ -107,6 +107,19 @@ sandbox = thunder.Sandbox.create(
   timestamps such as `ready_at` and `expires_at`) are as last read;
   `refresh()` reads them again. `wait()` returns 0 once the sandbox has
   finished and 1 if it failed; `poll()` returns None while it is live.
+- **Comparable hardware:** sandboxes created with the same `cohort` name run
+  on the same hardware group (the same CPU and GPU models, configured alike),
+  so their performance can be compared. The first sandbox binds the cohort to
+  a group, and the binding holds while any of its sandboxes is live and for 10
+  minutes after the last one ends. `sandbox.hardware_group` names the group.
+
+  ```python
+  sandboxes = [
+      thunder.Sandbox.create(image=image, cohort="eval-42", queue=True)
+      for _ in range(16)
+  ]
+  ```
+
 - **Pricing:** `sandbox.get_price_per_second()` is its resources' current rate
   in USD, with the timing-sensitive and region multipliers applied;
   `thunder.Client.default().get_pricing()` returns the rates and multipliers.
