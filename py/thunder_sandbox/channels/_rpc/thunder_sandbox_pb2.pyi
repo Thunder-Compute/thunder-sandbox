@@ -362,16 +362,18 @@ class NetworkMetrics(_message.Message):
     def __init__(self, rx_bytes: _Optional[int] = ..., tx_bytes: _Optional[int] = ..., rx_packets: _Optional[int] = ..., tx_packets: _Optional[int] = ...) -> None: ...
 
 class GpuMetrics(_message.Message):
-    __slots__ = ("index", "utilization_percent", "memory_used_bytes", "memory_total_bytes")
+    __slots__ = ("index", "utilization_percent", "memory_used_bytes", "memory_total_bytes", "memory_utilization_percent")
     INDEX_FIELD_NUMBER: _ClassVar[int]
     UTILIZATION_PERCENT_FIELD_NUMBER: _ClassVar[int]
     MEMORY_USED_BYTES_FIELD_NUMBER: _ClassVar[int]
     MEMORY_TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_UTILIZATION_PERCENT_FIELD_NUMBER: _ClassVar[int]
     index: int
     utilization_percent: float
     memory_used_bytes: int
     memory_total_bytes: int
-    def __init__(self, index: _Optional[int] = ..., utilization_percent: _Optional[float] = ..., memory_used_bytes: _Optional[int] = ..., memory_total_bytes: _Optional[int] = ...) -> None: ...
+    memory_utilization_percent: float
+    def __init__(self, index: _Optional[int] = ..., utilization_percent: _Optional[float] = ..., memory_used_bytes: _Optional[int] = ..., memory_total_bytes: _Optional[int] = ..., memory_utilization_percent: _Optional[float] = ...) -> None: ...
 
 class TunnelRequest(_message.Message):
     __slots__ = ("sandbox_id", "tunnel_id", "port", "received")
