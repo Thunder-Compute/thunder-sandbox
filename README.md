@@ -126,6 +126,9 @@ sandbox = thunder.Sandbox.create(
 - **Pricing:** `sandbox.get_price_per_second()` is its resources' current rate
   in USD, with the timing-sensitive and region multipliers applied;
   `thunder.Client.default().get_pricing()` returns the rates and multipliers.
+- **Regions:** `thunder.Client.default().get_regions()` returns the regions a
+  sandbox can ask for now (`broad`, `narrow_area`, `narrow_country`); pass any
+  of them as `region=` to `create`.
 
 If anything fails after Thunder accepted the sandbox, including cancellation,
 `create` stops it before raising.
