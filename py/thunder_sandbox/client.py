@@ -32,7 +32,7 @@ from ._common.exceptions import (
     _WaitWindowElapsedError,
 )
 from ._common.timestamps import parse_time
-from ._common.types import MAIN_WORKSPACE_ID, GPUType, Pricing, Workspace, workspace_scope
+from ._common.types import MAIN_WORKSPACE_ID, GPUType, Pricing, Regions, Workspace, workspace_scope
 from ._version import __version__
 from ._credentials import CredentialStore
 from ._sync import AsyncBridge, bridge, on_bridge
@@ -540,6 +540,32 @@ class Client:
         rate (see ``Sandbox.get_price_per_second``); an unpublished one is 1.
         """
         return bridge().run(self.get_pricing_async())
+
+    @on_bridge
+    async def get_regions_async(self) -> Regions:
+        """Awaitable form of ``get_regions``."""
+        response = await self._request("GET", "/sandbox-regions")
+
+        def names(key: str) -> tuple[str, ...]:
+            value = response.get(key) or []
+            if not isinstance(value, list) or not all(isinstance(one, str) for one in value):
+                raise ThunderError(f"invalid region list: {key}", code="invalid_regions")
+            return tuple(value)
+
+        return Regions(
+            broad=names("broadRegions"),
+            narrow_area=names("narrowAreaRegions"),
+            narrow_country=names("narrowCountryRegions"),
+        )
+
+    def get_regions(self) -> Regions:
+        """Fetch the regions a sandbox can ask for now: those with capacity.
+
+        A broad region is billed at the broad-region multiplier, and a
+        sandbox that asks only for narrow ones at the narrow-region
+        multiplier (see ``get_pricing``).
+        """
+        return bridge().run(self.get_regions_async())
 
     async def _sandbox_build(
         self, image: "Image"

@@ -121,25 +121,25 @@ class CreateTest(_ApiTest):
         self.assertNotIn(("POST", "/sandboxes/sbx-1/stop"), [r[:2] for r in self.requests])
 
     async def test_region_is_sent_as_given_and_read_back(self) -> None:
-        self.sandbox["region"] = ["us"]
-        for region in ("us", "eu-west", " US-East ", "jp", "me"):
+        self.sandbox["region"] = ["na"]
+        for region in ("na", "eu", " NA-East ", "uk", "me"):
             sandbox = await thunder.Sandbox.create_async(client=self.client, region=region)
             # Sent as given: the API normalizes and refuses unknown regions.
             self.assertEqual(self.start_body()["region"], region)
-        self.assertEqual(sandbox.region, ("us",))
-        self.assertEqual(sandbox.info.region, ("us",))
+        self.assertEqual(sandbox.region, ("na",))
+        self.assertEqual(sandbox.info.region, ("na",))
 
     async def test_a_list_of_regions_is_sent_and_read_back(self) -> None:
-        self.sandbox["region"] = ["ca", "us"]
-        for region in (["us", "ca"], ("us", "ca")):
+        self.sandbox["region"] = ["eu", "na"]
+        for region in (["na", "eu"], ("na", "eu")):
             sandbox = await thunder.Sandbox.create_async(client=self.client, region=region)
-            self.assertEqual(self.start_body()["region"], ["us", "ca"])
-        self.assertEqual(sandbox.region, ("ca", "us"))
+            self.assertEqual(self.start_body()["region"], ["na", "eu"])
+        self.assertEqual(sandbox.region, ("eu", "na"))
 
     async def test_a_single_region_from_an_older_api_is_read_back(self) -> None:
-        self.sandbox["region"] = "us"
-        sandbox = await thunder.Sandbox.create_async(client=self.client, region="us")
-        self.assertEqual(sandbox.region, ("us",))
+        self.sandbox["region"] = "na"
+        sandbox = await thunder.Sandbox.create_async(client=self.client, region="na")
+        self.assertEqual(sandbox.region, ("na",))
 
     async def test_overrides_are_sent_as_given(self) -> None:
         await thunder.Sandbox.create_async(
@@ -317,13 +317,9 @@ class CreateTest(_ApiTest):
             {"outbound_cidr_allowlist": ["::ffff:10.0.0.0/104"]},
             {"outbound_cidr_allowlist": ["10.0.0.0/33"]},
             {"outbound_domain_allowlist": ["a..b"]},
-            {"region": "us-east-1"},
-            {"region": ""},
-            {"region": "us east"},
             {"region": []},
-            {"region": ["us", "us-east-1"]},
-            {"region": ["us", 1]},
-            {"region": b"us"},
+            {"region": ["na", 1]},
+            {"region": b"na"},
             {"cohort": "eval-42"},  # without an image
             {"cohort": ""},
             {"cohort": "-eval"},
@@ -521,6 +517,7 @@ class PricingTest(_ApiTest):
     async def price(self, rates: dict[str, Any] | None = None, **fields: Any) -> float:
         self.sandbox = {**SANDBOX, **fields}
         self.answers[("GET", "/pricing")] = [{"pricing": dict(rates or self.RATES)}]
+        self.answers[("GET", "/sandbox-regions")] = [{"broadRegions": ["eu", "na"]}]
         sandbox = await thunder.Sandbox.from_id_async("sbx-1", client=self.client)
         return await sandbox.get_price_per_second_async() * 3600
 
@@ -530,6 +527,14 @@ class PricingTest(_ApiTest):
         self.assertEqual(pricing.timing_sensitive_multiplier, 1.5)
         self.assertEqual(pricing.broad_region_multiplier, 1.15)
         self.assertEqual(pricing.narrow_region_multiplier, 1.75)
+
+    async def test_regions_are_read(self) -> None:
+        self.answers[("GET", "/sandbox-regions")] = [{
+            "regions": [{"broadRegion": "na", "country": "us"}],
+            "broadRegions": ["eu", "na"], "narrowAreaRegions": [], "narrowCountryRegions": ["uk"],
+        }]
+        regions = await self.client.get_regions_async()
+        self.assertEqual(regions, thunder.Regions(broad=("eu", "na"), narrow_area=(), narrow_country=("uk",)))
 
     async def test_an_unpublished_multiplier_is_one(self) -> None:
         rates = {key: value for key, value in self.RATES.items() if "multiplier" not in key}
@@ -563,16 +568,14 @@ class PricingTest(_ApiTest):
 
     async def test_region_multipliers(self) -> None:
         cases = [
-            (["us"], 1.15),
+            (["na"], 1.15),
             (["eu"], 1.15),
-            (["ap"], 1.15),
-            ("us", 1.15),
+            ("na", 1.15),
             # One broad region is enough.
-            (["jp", "us"], 1.15),
+            (["uk", "na"], 1.15),
             (["eu", "uk"], 1.15),
-            (["us-east"], 1.75),
-            (["ap-northeast", "jp"], 1.75),
-            (["ca", "mx", "uk"], 1.75),
+            (["na-east"], 1.75),
+            (["us", "ca", "uk"], 1.75),
             (["me"], 1.75),
         ]
         for region, multiplier in cases:
@@ -582,5 +585,5 @@ class PricingTest(_ApiTest):
     async def test_the_multipliers_combine_and_cover_gpus(self) -> None:
         spec = {"cpu_count": 4, "memory_gib": 32, "storage_gib": 50,
                 "gpu_type": "A6000", "gpu_count": 2}
-        price = await self.price(spec=spec, timing_sensitive=True, region=["us-west"])
+        price = await self.price(spec=spec, timing_sensitive=True, region=["na-west"])
         self.assertAlmostEqual(price, (self.BASE + 2 * 1.0) * 1.5 * 1.75)

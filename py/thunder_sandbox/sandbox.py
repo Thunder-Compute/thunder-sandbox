@@ -337,17 +337,12 @@ class Sandbox:
         - ``queue``: wait for capacity without a scheduling timeout. It also
           starts a sandbox whose image must be built without a capacity check.
         - ``region``: where the sandbox may run: one region, or a list of
-          regions, any of which may host it. A region is broad (``"us"``,
-          ``"eu"`` for the European Economic Area, ``"ap"`` for
-          Asia-Pacific) or narrow: part of a broad region (``"us-east"``,
-          ``"us-central"``, ``"us-south"``, ``"us-west"``, ``"eu-west"``,
-          ``"eu-north"``, ``"eu-south"``, ``"ap-northeast"``,
-          ``"ap-southeast"``, ``"ap-south"``), a country (``"jp"``,
-          ``"kr"``, ``"au"``, ``"in"`` in Asia-Pacific; ``"uk"``, ``"ca"``,
-          ``"mx"``), or ``"me"`` (Middle East), ``"sa"`` (South America) or
-          ``"af"`` (Africa). A location, not a data-residency guarantee.
-          Default None: any region. The API refuses a region it doesn't
-          know, and raises ``CapacityError`` when none of the regions has
+          regions, any of which may host it. A region is broad (``"na"`` for
+          North America, ``"eu"`` for Europe) or narrow (an area or a
+          country). ``Client.get_regions`` lists the regions with capacity
+          now. A location, not a data-residency guarantee. Default None: any
+          region. The API refuses a region that is unknown or has no
+          capacity, and raises ``CapacityError`` when none of the regions has
           room.
         - ``cohort``: a name grouping sandboxes whose performance will be
           compared. They are timing-sensitive whatever ``timing_sensitive``
@@ -623,7 +618,8 @@ class Sandbox:
         # Independent of timing sensitivity: one broad region among the
         # regions asked for makes the sandbox broad; only narrow ones, narrow.
         if self._info.region:
-            broad = any(region.strip().lower() in _BROAD_REGIONS for region in self._info.region)
+            broad_regions = (await self._client.get_regions_async()).broad
+            broad = any(region.strip().lower() in broad_regions for region in self._info.region)
             total *= pricing.broad_region_multiplier if broad else pricing.narrow_region_multiplier
         # Published rates are per hour.
         return total / 3600
@@ -634,8 +630,8 @@ class Sandbox:
         A timing-sensitive sandbox's rate is multiplied by the timing-sensitive
         multiplier. Independently, a sandbox that asked for regions has its
         rate multiplied by the broad-region multiplier if any of them is broad
-        (``us``, ``eu`` or ``ap``), else by the narrow-region multiplier. A
-        sandbox with no region has no region multiplier."""
+        (one of ``Client.get_regions``' ``broad``), else by the narrow-region
+        multiplier. A sandbox with no region has no region multiplier."""
         return bridge().run(self.get_price_per_second_async())
 
     # ------------------------------------------------------------ state
@@ -1533,16 +1529,12 @@ def _validate_create(
             isinstance(regions, bytes)
             or not isinstance(regions, Sequence)
             or not regions
-            or not all(
-                isinstance(one, str) and _REGION.fullmatch(one.strip().lower())
-                for one in regions
-            )
+            or not all(isinstance(one, str) for one in regions)
         ):
-            # The API knows which regions exist; this catches only what can't
-            # be one, such as "us-east-1" or "", before the sandbox is started.
+            # Only the type: the API decides which regions exist and have
+            # capacity.
             raise InvalidRequestError(
-                "region must be a region such as 'us', 'eu-west' or 'jp', or a "
-                f"non-empty list of them, not {region!r}"
+                f"region must be a region name or a non-empty list of them, not {region!r}"
             )
     if cohort is not None and (not isinstance(cohort, str) or not _COHORT.fullmatch(cohort)):
         raise InvalidRequestError(
@@ -1557,10 +1549,7 @@ def _validate_create(
     return restart
 
 
-_REGION = re.compile(r"[a-z]{2}(-[a-z]+)?")
 _COHORT = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
-# The broad regions; every other region is narrow.
-_BROAD_REGIONS = frozenset({"us", "eu", "ap"})
 
 
 def _regions(value: object) -> tuple[str, ...] | None:

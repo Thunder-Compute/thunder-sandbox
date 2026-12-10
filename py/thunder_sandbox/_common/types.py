@@ -81,7 +81,7 @@ class Pricing:
     and per GPU of each type; and the multipliers that scale a sandbox's
     whole rate. ``timing_sensitive_multiplier`` applies to a timing-sensitive
     sandbox. ``broad_region_multiplier`` applies to a sandbox whose regions
-    include a broad one (``us``, ``eu`` or ``ap``), and
+    include a broad one (see ``Client.get_regions``), and
     ``narrow_region_multiplier`` to one whose regions are all narrow. A
     sandbox with no region has no region multiplier. A multiplier the API
     doesn't publish is 1."""
@@ -93,6 +93,17 @@ class Pricing:
     timing_sensitive_multiplier: float = 1.0
     broad_region_multiplier: float = 1.0
     narrow_region_multiplier: float = 1.0
+
+
+@dataclass(frozen=True)
+class Regions:
+    """The regions a sandbox can ask for now, each with capacity: the broad
+    regions (``na``, ``eu``), and the narrow ones, areas and countries. They
+    change as capacity does."""
+
+    broad: tuple[str, ...]
+    narrow_area: tuple[str, ...]
+    narrow_country: tuple[str, ...]
 
 
 @dataclass(frozen=True)
