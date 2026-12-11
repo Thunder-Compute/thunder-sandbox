@@ -71,9 +71,9 @@ asyncio.run(main())
 
 `Sandbox.create` returns once Thunder has accepted the sandbox; it may still be
 starting or queued, and `wait_until_ready()` waits for it. Every sandbox boots
-its image as a VM, unless created with `timing_sensitive=True` or in a
-`cohort`, which runs the image as a gVisor container with physical GPUs passed
-through. Commands run in it as root.
+its image as a VM, unless created with `timing_sensitive=True`, which runs the
+image as a gVisor container with physical GPUs passed through. Commands run in
+it as root.
 
 To boot as a VM, an image runs its own systemd as PID 1, so it must be Debian,
 Ubuntu, Fedora, CentOS Stream, Rocky Linux, AlmaLinux, Arch Linux or openSUSE.
@@ -109,8 +109,8 @@ sandbox = thunder.Sandbox.create(
   finished and 1 if it failed; `poll()` returns None while it is live.
 - **Comparable hardware:** sandboxes created with the same `cohort` name run
   on the same hardware group (the same CPU and GPU models, configured alike),
-  so their performance can be compared. Cohort sandboxes are always
-  timing-sensitive, so they need an `image`. The first sandbox binds the cohort to
+  so their performance can be compared. A cohort may hold VM and
+  timing-sensitive sandboxes alike. The first sandbox binds the cohort to
   a group, and the binding holds while any of its sandboxes is live and for 10
   minutes after the last one ends. `sandbox.hardware_group` names the group;
   it is None where Thunder doesn't group hardware yet, and the sandbox may then

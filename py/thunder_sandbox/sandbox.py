@@ -156,8 +156,6 @@ class Sandbox:
             outbound_cidr_allowlist=outbound_cidr_allowlist,
             outbound_domain_allowlist=outbound_domain_allowlist,
         )
-        # A cohort exists to compare timings, so its sandboxes always are.
-        timing_sensitive = timing_sensitive or cohort is not None
         resolved_client = client or Client.default()
         workspace_id = await resolved_client._resolve_workspace(workspace)
         spec: dict[str, object] = {
@@ -281,8 +279,7 @@ class Sandbox:
         """Create a sandbox and return once Thunder has accepted it.
 
         It may still be starting, or queued: ``wait_until_ready`` waits.
-        Every sandbox boots its image as a VM, unless ``timing_sensitive``
-        or in a ``cohort``.
+        Every sandbox boots its image as a VM, unless ``timing_sensitive``.
 
         - ``image``: an ``Image`` recipe. The sandbox starts at once and, with
           status ``BUILDING``, counts against the sandbox limit while Thunder
@@ -298,7 +295,7 @@ class Sandbox:
           Default: Thunder's base Ubuntu image. To boot as a VM, the image
           runs its own systemd as PID 1, so it must be Debian, Ubuntu,
           Fedora, CentOS Stream, Rocky Linux, AlmaLinux, Arch Linux or
-          openSUSE; ``timing_sensitive`` and ``cohort`` run any image.
+          openSUSE; ``timing_sensitive`` runs any image.
         - ``entrypoint``, ``cmd``, ``workdir``: the image's command, overridden
           for this sandbox as ``docker run`` overrides it; Thunder merges
           them, and the image itself is unchanged. None (the default) keeps the
@@ -345,11 +342,10 @@ class Sandbox:
           capacity, and raises ``CapacityError`` when none of the regions has
           room.
         - ``cohort``: a name grouping sandboxes whose performance will be
-          compared. They are timing-sensitive whatever ``timing_sensitive``
-          says (and so need ``image``), and every sandbox of an
-          organization's cohort runs on
-          comparable hardware: the first one binds the cohort to a hardware
-          group (the same CPU and GPU models, configured alike), and the
+          compared. Every sandbox of an organization's cohort runs on
+          comparable hardware, whether or not it is ``timing_sensitive``:
+          the first one binds the cohort to a hardware group (the same CPU
+          and GPU models, configured alike), and the
           binding holds while any of its sandboxes is live and for 10 minutes
           after the last one ends; then the name is free to bind anew. A
           cohort never moves to other hardware while bound: when its group has
@@ -357,8 +353,8 @@ class Sandbox:
           1 to 63 letters, digits, ``.``, ``_`` or ``-``, starting and ending
           with a letter or digit. ``hardware_group`` reads the group. Default
           None: any hardware. Where Thunder doesn't group hardware yet, the
-          name is ignored: the sandbox is still timing-sensitive, but may run
-          on any hardware, and ``hardware_group`` stays None.
+          name is ignored: the sandbox may run on any hardware, and
+          ``hardware_group`` stays None.
         - ``block_network``, ``outbound_cidr_allowlist``,
           ``outbound_domain_allowlist``: the outbound policy, exactly as
           ``network.update_policy`` takes it.
@@ -1521,8 +1517,6 @@ def _validate_create(
             raise InvalidRequestError(f"{label} must be a boolean")
     if timing_sensitive and image is None:
         raise InvalidRequestError("timing_sensitive requires an image")
-    if cohort is not None and image is None:
-        raise InvalidRequestError("cohort requires an image: a cohort's sandboxes are timing-sensitive")
     if region is not None:
         regions = [region] if isinstance(region, str) else region
         if (
