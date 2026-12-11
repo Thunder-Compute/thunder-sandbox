@@ -98,15 +98,15 @@ class CreateTest(_ApiTest):
         self.assertIsNone(sandbox.region)
         self.assertIsNone(sandbox.cohort)
 
-    async def test_a_cohort_is_timing_sensitive_and_reads_back_its_hardware_group(self) -> None:
+    async def test_a_cohort_is_sent_without_timing_sensitive_and_reads_back_its_hardware_group(self) -> None:
         self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING"}}]
-        self.sandbox.update(cohort="eval-42", hardware_group="g-1", timing_sensitive=True)
+        self.sandbox.update(cohort="eval-42", hardware_group="g-1")
         sandbox = await thunder.Sandbox.create_async(
             image=thunder.Image.from_registry("python:3.12"), client=self.client, cohort="eval-42"
         )
         body = self.start_body()
         self.assertEqual(body["cohort"], "eval-42")
-        self.assertIs(body["timing_sensitive"], True)
+        self.assertNotIn("timing_sensitive", body)
         self.assertEqual(sandbox.cohort, "eval-42")
         self.assertEqual(sandbox.hardware_group, "g-1")
 
@@ -320,7 +320,6 @@ class CreateTest(_ApiTest):
             {"region": []},
             {"region": ["na", 1]},
             {"region": b"na"},
-            {"cohort": "eval-42"},  # without an image
             {"cohort": ""},
             {"cohort": "-eval"},
             {"cohort": "eval run"},
