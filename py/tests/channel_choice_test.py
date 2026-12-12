@@ -123,6 +123,53 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
                 if kept:
                     self.assertIsNotNone(sandbox._channel._ready_at)
 
+    @needs_grpc
+    async def test_the_waits_channel_is_chosen_only_while_the_sandbox_is_ready(self) -> None:
+        # The channel wait_until_ready keeps is not a choice. The first call
+        # uses it only while the sandbox is still ready. A stop before then
+        # raises, rather than using that channel or, after terminate, opening
+        # a replacement.
+        for name, stop in (
+            ("still ready", None),
+            ("stopped", "refresh"),
+            ("terminated", "terminate"),
+        ):
+            with self.subTest(stop=name):
+                sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+
+                async def startup(
+                    deadline: float | None, sandbox: Sandbox = sandbox
+                ) -> bool:
+                    sandbox._info = replace(READY_VM)
+                    return True
+
+                with mock.patch.object(GRPCChannel, "prepare"), \
+                        mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
+                    await sandbox.wait_until_ready_async(timeout_sec=60)
+                prepared = sandbox._channel
+                self.assertIsInstance(prepared, GRPCChannel)
+                self.assertIsNone(sandbox._channel_kind)
+                if stop == "refresh":
+                    sandbox._info = replace(sandbox._info, status=SandboxStatus.FINISHED)
+                    with mock.patch.object(prepared, "close", mock.AsyncMock()) as close:
+                        with self.assertRaises(SandboxFailedError) as raised:
+                            await sandbox._get_channel()
+                    self.assertIn("finished", str(raised.exception))
+                    close.assert_awaited()
+                    self.assertIsNone(sandbox._channel)
+                    self.assertIsNone(sandbox._channel_kind)
+                elif stop == "terminate":
+                    await sandbox._close_connection()
+                    sandbox._info = replace(sandbox._info, status=SandboxStatus.FINISHED)
+                    with self.assertRaises(SandboxFailedError) as raised:
+                        await sandbox._get_channel()
+                    self.assertIn("finished", str(raised.exception))
+                    self.assertIsNone(sandbox._channel)
+                    self.assertIsNone(sandbox._channel_kind)
+                else:
+                    self.assertIs(await sandbox._get_channel(), prepared)
+                    self.assertIs(sandbox._channel_kind, GRPCChannel)
+
     async def test_a_sandbox_still_starting_times_out(self) -> None:
         # A queued sandbox has no scheduling timeout, so the wait has its own.
         sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False, queued=True)

@@ -1109,7 +1109,9 @@ class Sandbox:
         timeout of its own. It raises ``SandboxTimeoutError`` if the sandbox
         is still starting then, and ``SandboxFailedError`` if it isn't ready
         (startup failed, or it has stopped). Neither chooses a channel, so a
-        later call chooses again. Once ready, the channel is:
+        later call chooses again. A channel the wait prepared is kept for
+        that call, and chosen only once this finds the sandbox still ready.
+        Once ready, the channel is:
 
         - gRPC, through Thunder's gateways, for a sandbox the API reports
           reachable through them: every sandbox created with SDK 1.0 or later.
@@ -1118,26 +1120,33 @@ class Sandbox:
           container for one with an image (SSH-Docker), and SSH on the VM
           itself for one without (SSH-Host).
         """
-        if self._channel is None:
-            if self._channel_kind is None:
-                if self._info.status is SandboxStatus.BUILDING:
-                    # The build is Thunder's to bound, as in wait_until_ready.
-                    await self._wait_until_built()
-                if self._info.status is SandboxStatus.CREATED:
-                    # A sandbox restored from a snapshot gets the restore's
-                    # budget too.
-                    timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS + self._restore_budget_sec
-                    if not await self._wait_for_startup_preparing(time.monotonic() + timeout_sec):
-                        raise SandboxTimeoutError(
-                            f"sandbox {self.id} did not become ready within {timeout_sec:g} "
-                            "seconds; to wait longer, call wait_until_ready with a longer "
-                            "timeout_sec (or None) first"
-                        )
-                self._raise_unless_ready()
-                self._channel_kind = _channel_type(self._info)
-            if self._channel is None:  # else the wait's prepared channel
-                # A callable, so the channel sees the info a refresh replaces.
-                self._channel = self._channel_kind(self._client, lambda: self._info)
+        # _channel_kind is the choice. A startup wait may already have stored
+        # its prepared channel in _channel; that is not a choice, so a stop
+        # before this call still fails here instead of using it. Once chosen,
+        # the channel is kept even if the sandbox has since stopped, as is a
+        # replacement of the same kind after _close_connection.
+        if self._channel_kind is None:
+            if self._info.status is SandboxStatus.BUILDING:
+                # The build is Thunder's to bound, as in wait_until_ready.
+                await self._wait_until_built()
+            if self._info.status is SandboxStatus.CREATED:
+                # A sandbox restored from a snapshot gets the restore's
+                # budget too.
+                timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS + self._restore_budget_sec
+                if not await self._wait_for_startup_preparing(time.monotonic() + timeout_sec):
+                    raise SandboxTimeoutError(
+                        f"sandbox {self.id} did not become ready within {timeout_sec:g} "
+                        "seconds; to wait longer, call wait_until_ready with a longer "
+                        "timeout_sec (or None) first"
+                    )
+            if self._channel is not None and self.status != SandboxStatus.READY:
+                # The wait kept a channel the sandbox can no longer use.
+                await self._close_connection()
+            self._raise_unless_ready()
+            self._channel_kind = _channel_type(self._info)
+        if self._channel is None:  # else the wait's prepared channel
+            # A callable, so the channel sees the info a refresh replaces.
+            self._channel = self._channel_kind(self._client, lambda: self._info)
         return self._channel
 
     def _raise_unless_ready(self) -> None:
@@ -1214,7 +1223,9 @@ class Sandbox:
         issues it early, the token fetched (``GRPCChannel.prepare``). The
         channel is kept if the sandbox is ready and uses gRPC, and closed
         otherwise: when the wait fails, times out or is cancelled, or the
-        sandbox stopped. Nothing prepared delays or fails the wait."""
+        sandbox stopped. Kept does not mean chosen (``_channel_kind`` stays
+        unset), so a stop before the first call still fails that call.
+        Nothing prepared delays or fails the wait."""
         channel = self._prepare_channel()
         if channel is None:
             return await self._wait_for_startup(deadline)
@@ -1227,7 +1238,8 @@ class Sandbox:
                 and _channel_type(self._info) is type(channel)
             ):
                 channel.sandbox_ready()
-                self._channel_kind = type(channel)
+                # Not _channel_kind: choosing happens in _get_channel, after
+                # it has seen the sandbox still ready.
                 self._channel, channel = channel, None
             return started
         finally:
