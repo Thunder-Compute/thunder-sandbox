@@ -21,7 +21,10 @@ Three things make a call:
   another chosen for new calls only if that probe fails too; calls still
   using the old one finish there, or fail and retry on their own. A
   gateway letting the connection go (GOAWAY) has the next call choose again.
-  A sandbox that has ended, or doesn't exist, fails a call at once.
+  A sandbox that has ended, or doesn't exist, fails a call at once. For a
+  few seconds after the sandbox is reported ready (``JUST_READY_SEC``), a
+  gateway may not serve it yet: when none does, those that answered are
+  probed again every few tens of milliseconds before the call backs off.
 - **Retries.** A transport failure (``UNAVAILABLE``, ``DEADLINE_EXCEEDED``,
   ``RESOURCE_EXHAUSTED``) is retried with backoff until ``RETRY_GRACE_SEC``
   has passed without progress, and so is Thunder's API being unreachable or
@@ -37,9 +40,16 @@ sandbox hasn't acknowledged and resends it on the next call, and a broken
 call is attached again, under the tunnel's ID, for up to
 ``TUNNEL_RESUME_GRACE_SEC``.
 
+While a sandbox starts, ``prepare`` gets the first call's way ready in the
+background: it lists the gateways, starts connecting to each (TCP and TLS),
+and asks for the token. An API that issues tokens only once the sandbox is
+ready refuses that request, and the first call then asks again. None of it
+is required: whatever didn't work, the first call does as above. A gateway
+list older than ``PREPARED_LIST_MAX_AGE_SEC`` is listed again.
+
 ``Sandbox`` uses it, once a sandbox is ready, for every sandbox created with
-SDK 1.0 or later. Sandboxes from before SDK 1.0 use the deprecated SSH
-channels.
+SDK 1.0 or later, and prepares it while waiting for a sandbox to start.
+Sandboxes from before SDK 1.0 use the deprecated SSH channels.
 """
 
 from __future__ import annotations
@@ -168,6 +178,16 @@ TUNNEL_CHUNK_BYTES = 64 << 10
 TUNNEL_RESUME_GRACE_SEC = 280.0
 # How long ``close`` waits for the sandbox to take the reset.
 TUNNEL_CLOSE_GRACE_SEC = 5.0
+# A gateway list ``prepare`` fetched is used by the first call up to this old;
+# an older one is listed again.
+PREPARED_LIST_MAX_AGE_SEC = 60.0
+# Choosing a gateway within this long of the sandbox being reported ready, a
+# gateway that answers but doesn't serve it yet is probed again after
+# _QUICK_PROBE_* rather than after the call's backoff, for up to this long
+# again: it may not have heard yet.
+JUST_READY_SEC = 3.0
+_QUICK_PROBE_INITIAL_SEC = 0.025
+_QUICK_PROBE_MAX_SEC = 0.1
 _STATUS_POLL_INITIAL_SEC = 0.1
 _STATUS_POLL_MAX_SEC = 1.0
 
@@ -324,12 +344,28 @@ class _TokenSource:
             assert self._token is not None
             return self._token
 
-    async def _fetch(self) -> None:
+    async def prefetch(self) -> None:
+        """Fetch the token ahead of the first call, while the sandbox may still
+        be starting. Any failure is left to that call, which fetches it again:
+        an API that issues tokens only for a ready sandbox refuses this one
+        (``SANDBOX_NOT_READY``)."""
+        async with self._lock:
+            if self._token is None:
+                with contextlib.suppress(Exception):
+                    await self._fetch(ahead=True)
+
+    async def _fetch(self, *, ahead: bool = False) -> None:
         info = self._info()
         body: dict[str, object] = {"sandboxId": info.id}
         if info.workspace_id != MAIN_WORKSPACE_ID:
             body["workspaceId"] = info.workspace_id
-        response = await _api_request(self._client, self._info, "POST", "/sandbox-gateway/token", body)
+        path = "/sandbox-gateway/token"
+        if ahead:
+            # Not through _api_request: a refusal for a sandbox still
+            # starting is expected here, and needs no check that it stopped.
+            response = await self._client._request("POST", path, body)
+        else:
+            response = await _api_request(self._client, self._info, "POST", path, body)
         token = response.get("token")
         if not isinstance(token, str) or not token:
             raise SandboxFailedError("Thunder did not return a gateway token")
@@ -366,6 +402,15 @@ class _Connection:
     dropped: bool = False
     # Notices the gateway letting the connection go; see ``_watch``.
     watcher: asyncio.Task[None] | None = None
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """What ``prepare`` got ready for the first call."""
+
+    listed_at: float  # time.monotonic()
+    gateways: _Gateways
+    connections: list[_Connection]
 
 
 @dataclass(frozen=True)
@@ -423,6 +468,15 @@ def _open(address: str, gateways: _Gateways) -> _Connection:
         pb_grpc.GuestDaemonStub(channel),  # type: ignore[no-untyped-call]
         pb_grpc.GatewayStub(channel),  # type: ignore[no-untyped-call]
     )
+
+
+def _open_all(gateways: _Gateways) -> list[_Connection]:
+    """A connection to every gateway, each already connecting: the TCP and
+    TLS handshakes go on while the caller does other things."""
+    connections = [_open(address, gateways) for address in gateways.addresses]
+    for connection in connections:
+        connection.channel.get_state(try_to_connect=True)
+    return connections
 
 
 def _choose(probes: list[_Probe], rng: random.Random | None = None) -> _Probe | None:
@@ -489,6 +543,49 @@ class GRPCChannel(ExecutionChannel):
         self._retired: set[_Connection] = set()
         self._connect_lock = asyncio.Lock()
         self._tunnels: weakref.WeakSet[_GRPCTunnel] = weakref.WeakSet()
+        # prepare's work: its tasks, and what the first _select takes.
+        self._preparing: tuple[asyncio.Task[None], asyncio.Task[None]] | None = None
+        self._prepared: _Prepared | None = None
+        # When, on time.monotonic(), the sandbox was seen becoming ready.
+        self._ready_at: float | None = None
+
+    def prepare(self) -> None:
+        """Start, in the background, what the first call needs, while the
+        sandbox is still starting: the gateway list, a connection to each
+        gateway, and the token. Nothing waits on it, and a part that fails
+        is done again by the first call, as without it. ``close`` stops it."""
+        if self._preparing is None:
+            self._preparing = (
+                asyncio.ensure_future(self._prepare_gateways()),
+                asyncio.ensure_future(self._tokens.prefetch()),
+            )
+
+    def sandbox_ready(self) -> None:
+        """The sandbox was just seen becoming ready: for ``JUST_READY_SEC``,
+        a gateway not serving it yet is probed again at once."""
+        self._ready_at = time.monotonic()
+
+    async def _prepare_gateways(self) -> None:
+        try:
+            gateways = await self._list_gateways()
+        except Exception:  # noqa: BLE001 - the first call lists them again, and reports why
+            return
+        # Kept at once, with no await between: close() finds what was opened.
+        self._prepared = _Prepared(time.monotonic(), gateways, _open_all(gateways))
+
+    async def _take_prepared(self) -> _Prepared | None:
+        """What ``prepare`` got ready, once, if it is recent enough; a listing
+        still under way is waited for rather than made again."""
+        if self._preparing is not None:
+            listing = self._preparing[0]
+            if not listing.done():
+                await asyncio.wait({listing})
+        prepared, self._prepared = self._prepared, None
+        if prepared is not None and time.monotonic() - prepared.listed_at > PREPARED_LIST_MAX_AGE_SEC:
+            for connection in prepared.connections:
+                await connection.channel.close(grace=None)
+            return None
+        return prepared
 
     @property
     def _sandbox_id(self) -> str:
@@ -533,7 +630,7 @@ class GRPCChannel(ExecutionChannel):
         finally:
             await self._release(connection)
 
-    async def _select(self) -> _Connection:
+    async def _list_gateways(self) -> _Gateways:
         # The API reports no gateway ready (GATEWAYS_UNAVAILABLE) as
         # unavailable, which is retried like any gateway outage.
         response = await _api_request(self._client, self._info, "GET", "/sandbox-gateway/gateways")
@@ -545,25 +642,63 @@ class GRPCChannel(ExecutionChannel):
         if not addresses:
             raise _GatewayUnavailable("Thunder listed no gateway")
         ca = response.get("caBundle")
-        gateways = _Gateways(
+        return _Gateways(
             addresses,
             ca.encode() if isinstance(ca, str) and ca else None,
             str(response.get("serverName") or "") or None,
         )
-        metadata = await self._metadata()
-        connections = [_open(address, gateways) for address in addresses]
+
+    def _just_ready(self) -> bool:
+        return self._ready_at is not None and time.monotonic() - self._ready_at < JUST_READY_SEC
+
+    async def _probe_all(
+        self, connections: list[_Connection], metadata: tuple[tuple[str, str], ...]
+    ) -> tuple[_Probe | None, list[BaseException]]:
+        """The gateway chosen among ``connections`` (None if none serves the
+        sandbox), and the refusals."""
         results = await asyncio.gather(
             *(self._probe(connection, metadata) for connection in connections),
             return_exceptions=True,
         )
         probes = [result for result in results if isinstance(result, _Probe)]
         refusals = [result for result in results if isinstance(result, BaseException)]
-        # A gateway that refused, while another serves the sandbox, is left
-        # out: a refusal is the answer only when no gateway serves it.
-        chosen = _choose(probes)
-        for connection in connections:
-            if chosen is None or connection is not chosen.connection:
-                await connection.channel.close(grace=None)
+        return _choose(probes), refusals
+
+    async def _select(self) -> _Connection:
+        prepared = await self._take_prepared()
+        if prepared is not None:
+            connections = prepared.connections
+        else:
+            # Connecting while the token is fetched.
+            connections = _open_all(await self._list_gateways())
+        chosen: _Probe | None = None
+        just_ready = self._just_ready()
+        try:
+            metadata = await self._metadata()
+            # A gateway that refused, while another serves the sandbox, is
+            # left out: a refusal is the answer only when no gateway serves it.
+            chosen, refusals = await self._probe_all(connections, metadata)
+            # Counted from now: an unreachable gateway holds the first round
+            # up to PROBE_TIMEOUT_SEC, and isn't probed again here.
+            quick_until = time.monotonic() + JUST_READY_SEC if just_ready else 0.0
+            delay = _QUICK_PROBE_INITIAL_SEC
+            while chosen is None and not refusals and time.monotonic() < quick_until:
+                # Only gateways that answered: one that didn't is no nearer
+                # to answering now.
+                answered = [
+                    connection
+                    for connection in connections
+                    if connection.channel.get_state() is grpc.ChannelConnectivity.READY
+                ]
+                if not answered:
+                    break
+                await asyncio.sleep(delay)
+                delay = min(_QUICK_PROBE_MAX_SEC, delay * 2.0)
+                chosen, refusals = await self._probe_all(answered, metadata)
+        finally:
+            for connection in connections:
+                if chosen is None or connection is not chosen.connection:
+                    await connection.channel.close(grace=None)
         if chosen is None:
             if refusals:
                 # The token, which the caller's retry renews once, or the
@@ -908,6 +1043,14 @@ class GRPCChannel(ExecutionChannel):
         return tunnel
 
     async def close(self) -> None:
+        if self._preparing is not None:
+            for task in self._preparing:
+                task.cancel()
+            await asyncio.wait(self._preparing)
+        prepared, self._prepared = self._prepared, None
+        if prepared is not None:
+            for connection in prepared.connections:
+                await connection.channel.close(grace=None)
         await asyncio.gather(*(tunnel.close() for tunnel in list(self._tunnels)))
         async with self._connect_lock:
             connections = [*self._retired, *([self._connection] if self._connection else [])]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 import unittest
 from dataclasses import replace
@@ -96,6 +97,31 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
                 replacement = await sandbox._get_channel()
                 self.assertIsNot(replacement, channel)
                 self.assertIs(type(replacement), kind)
+
+    @needs_grpc
+    async def test_the_wait_prepares_the_grpc_channel_and_keeps_it_only_if_used(self) -> None:
+        # Kept for a sandbox that uses gRPC once ready; closed for one that
+        # doesn't, and when the wait ends without the sandbox ready.
+        outcomes = [(name, info, kind is GRPCChannel) for name, info, kind in self.kinds()]
+        outcomes.append(("still starting", {"status": SandboxStatus.CREATED}, False))
+        for name, info, kept in outcomes:
+            with self.subTest(outcome=name):
+                sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+
+                async def startup(deadline: float | None) -> bool:
+                    sandbox._info = replace(READY_VM, **info)
+                    return sandbox.status is not SandboxStatus.CREATED
+
+                with mock.patch.object(GRPCChannel, "prepare") as prepare, \
+                        mock.patch.object(GRPCChannel, "close") as close, \
+                        mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
+                    with contextlib.suppress(SandboxTimeoutError):
+                        await sandbox.wait_until_ready_async(timeout_sec=60)
+                prepare.assert_called_once()
+                self.assertEqual(type(sandbox._channel) is GRPCChannel, kept)
+                self.assertEqual(close.await_count, 0 if kept else 1)
+                if kept:
+                    self.assertIsNotNone(sandbox._channel._ready_at)
 
     async def test_a_sandbox_still_starting_times_out(self) -> None:
         # A queued sandbox has no scheduling timeout, so the wait has its own.
