@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
-from typing import Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import quote
 
 import asyncssh
@@ -78,6 +78,9 @@ from .image import Image
 from .network import Network
 from .process import ImageCommand, Process
 
+if TYPE_CHECKING:
+    from .channels.grpc_channel import GRPCChannel
+
 
 class Sandbox:
     """A handle on one Thunder sandbox.
@@ -102,6 +105,8 @@ class Sandbox:
         # The kind chosen first, which a replacement after _close_connection
         # keeps: by then _gateway_enabled may be false (a finished sandbox).
         self._channel_kind: _ChannelType | None = None
+        # Whether a startup wait is preparing a gRPC channel (one at a time).
+        self._preparing_channel = False
         # Added to wait_until_ready's timeout for a sandbox this handle
         # created from a snapshot: its disk is restored before it boots.
         self._restore_budget_sec = 0.0
@@ -226,6 +231,8 @@ class Sandbox:
                     if not isinstance(upload, dict) or context is None:
                         raise ConnectionError("Thunder returned an invalid build context upload")
                     await resolved_client._upload_build_context(context, upload)
+            # Read back: the start's answer has the ID and name, not the status
+            # (building or created), the resources or the rest of ``info``.
             sandbox = await Sandbox.from_id_async(sandbox_id, client=resolved_client)
             # An API from before workspaces ignores the selector and starts the
             # sandbox in main. Stop it (below) rather than leave it where the
@@ -493,7 +500,7 @@ class Sandbox:
             await self._wait_until_built()
         limit = None if timeout_sec is None else timeout_sec + self._restore_budget_sec
         deadline = None if limit is None else time.monotonic() + limit
-        if not await self._wait_for_startup(deadline):
+        if not await self._wait_for_startup_preparing(deadline):
             raise SandboxTimeoutError(
                 f"sandbox {self.id} did not become ready within {limit:g} seconds"
             )
@@ -1120,7 +1127,7 @@ class Sandbox:
                     # A sandbox restored from a snapshot gets the restore's
                     # budget too.
                     timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS + self._restore_budget_sec
-                    if not await self._wait_for_startup(time.monotonic() + timeout_sec):
+                    if not await self._wait_for_startup_preparing(time.monotonic() + timeout_sec):
                         raise SandboxTimeoutError(
                             f"sandbox {self.id} did not become ready within {timeout_sec:g} "
                             "seconds; to wait longer, call wait_until_ready with a longer "
@@ -1128,8 +1135,9 @@ class Sandbox:
                         )
                 self._raise_unless_ready()
                 self._channel_kind = _channel_type(self._info)
-            # A callable, so the channel sees the info a refresh replaces.
-            self._channel = self._channel_kind(self._client, lambda: self._info)
+            if self._channel is None:  # else the wait's prepared channel
+                # A callable, so the channel sees the info a refresh replaces.
+                self._channel = self._channel_kind(self._client, lambda: self._info)
         return self._channel
 
     def _raise_unless_ready(self) -> None:
@@ -1199,6 +1207,51 @@ class Sandbox:
                 return
             await _sleep_until_next_poll(None, delay, retry_after)
             delay = min(5.0, delay * 2.0)
+
+    async def _wait_for_startup_preparing(self, deadline: float | None) -> bool:
+        """``_wait_for_startup``, preparing the gRPC channel meanwhile so the
+        first call after it finds the gateways connected and, where the API
+        issues it early, the token fetched (``GRPCChannel.prepare``). The
+        channel is kept if the sandbox is ready and uses gRPC, and closed
+        otherwise: when the wait fails, times out or is cancelled, or the
+        sandbox stopped. Nothing prepared delays or fails the wait."""
+        channel = self._prepare_channel()
+        if channel is None:
+            return await self._wait_for_startup(deadline)
+        self._preparing_channel = True
+        try:
+            started = await self._wait_for_startup(deadline)
+            if (
+                self._channel is None
+                and self.status is SandboxStatus.READY
+                and _channel_type(self._info) is type(channel)
+            ):
+                channel.sandbox_ready()
+                self._channel_kind = type(channel)
+                self._channel, channel = channel, None
+            return started
+        finally:
+            self._preparing_channel = False
+            if channel is not None:
+                await channel.close()
+
+    def _prepare_channel(self) -> GRPCChannel | None:
+        """A gRPC channel preparing itself, for a startup wait about to begin,
+        or None. Before it is ready, a sandbox doesn't say which channel it
+        will use; every sandbox created with SDK 1.0 or later uses gRPC."""
+        if (
+            self._channel is not None
+            or self._channel_kind is not None
+            or self._preparing_channel
+            or self.status is not SandboxStatus.CREATED
+        ):
+            return None
+        try:
+            channel = _grpc_channel()(self._client, lambda: self._info)
+            channel.prepare()
+        except Exception:  # noqa: BLE001 - preparing is never what fails a wait
+            return None
+        return channel
 
     async def _wait_for_startup(self, deadline: float | None) -> bool:
         """Read the sandbox until it has left ``created``.
@@ -1780,7 +1833,7 @@ def _channel_type(info: SandboxInfo) -> _ChannelType:
     return SSHHostChannel
 
 
-def _grpc_channel() -> _ChannelType:
+def _grpc_channel() -> type[GRPCChannel]:
     # Imported here: gRPC takes a while to load, and only these use it.
     from .channels.grpc_channel import GRPCChannel
 
