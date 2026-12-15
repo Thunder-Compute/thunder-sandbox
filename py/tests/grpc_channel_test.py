@@ -792,6 +792,28 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         current.channel.close.assert_not_awaited()
         self.assertIn(current, channel._retired)
 
+    async def test_a_nearer_gateway_far_busier_than_the_one_in_use_is_not_taken(self) -> None:
+        assert direct is not None
+        busy = direct.LOAD_FLOOR_BYTES + 1
+        channel = self.timed([(0.0, 0.05, True)], [(0.0, 0.01, True)])
+        probe = channel._probe
+
+        async def loaded(connection: Any, metadata: Any) -> Any:
+            answer = await probe(connection, metadata)
+            load = busy if connection.address == "g1:443" else 0
+            return direct._Probe(answer.connection, answer.total_sec, load, answer.serving)
+
+        channel._probe = loaded
+        current = channel.open_("g0:443", None)
+        current.users = 1
+        channel._connection = current
+        channel._gateways = direct._Gateways(("g0:443", "g1:443"), None, None)
+        with mock.patch.object(direct, "_open", channel.open_), \
+                mock.patch.object(direct, "RECONSIDER_AFTER_SEC", 0.0):
+            await asyncio.wait_for(channel._reconsider(current), 5)
+        self.assertIs(channel._connection, current)
+        self.assertFalse(current.dropped)
+
     async def test_a_gateway_about_as_near_keeps_the_calls(self) -> None:
         channel, current = await self.reconsidered(0.05, 0.045)
         self.assertIs(channel._connection, current)

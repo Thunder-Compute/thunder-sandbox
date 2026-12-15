@@ -1014,11 +1014,13 @@ class GRPCChannel(ExecutionChannel):
                 *(self._probe(connection, metadata) for connection in [current, *others]),
                 return_exceptions=True,
             )
-            better = _choose([result for result in results if isinstance(result, _Probe)])
+            if not isinstance(now, _Probe) or not now.serving:
+                return
+            # Judged with the gateway in use, so the load limit counts it.
+            better = _choose([now, *(result for result in results if isinstance(result, _Probe))])
             if (
-                not isinstance(now, _Probe)
-                or not now.serving
-                or better is None
+                better is None
+                or better.connection is current
                 or now.total_sec <= _band(better.total_sec)
             ):
                 return
