@@ -97,6 +97,8 @@ class CreateTest(_ApiTest):
         self.assertEqual(sandbox.id, "sbx-1")
         self.assertIsNone(sandbox.region)
         self.assertIsNone(sandbox.cohort)
+        # Its first call is sent while it starts.
+        self.assertTrue(sandbox._created_here)
 
     async def test_a_cohort_is_sent_without_timing_sensitive_and_reads_back_its_hardware_group(self) -> None:
         self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING"}}]

@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
-from typing import Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from urllib.parse import quote
 
 import asyncssh
@@ -78,6 +78,9 @@ from .image import Image
 from .network import Network
 from .process import ImageCommand, Process
 
+if TYPE_CHECKING:
+    from .channels.grpc_channel import GRPCChannel
+
 
 class Sandbox:
     """A handle on one Thunder sandbox.
@@ -102,6 +105,15 @@ class Sandbox:
         # The kind chosen first, which a replacement after _close_connection
         # keeps: by then _gateway_enabled may be false (a finished sandbox).
         self._channel_kind: _ChannelType | None = None
+        # Whether a startup wait is preparing a gRPC channel (one at a time).
+        self._preparing_channel = False
+        # Whether this handle created the sandbox, which then uses gRPC: a
+        # call on it while it starts is sent at once (see _send_early).
+        self._created_here = False
+        # A wait for startup that calls sent early share, and the read of
+        # the sandbox once one was served.
+        self._startup: asyncio.Future[None] | None = None
+        self._catching_up: asyncio.Task[None] | None = None
         # Added to wait_until_ready's timeout for a sandbox this handle
         # created from a snapshot: its disk is restored before it boots.
         self._restore_budget_sec = 0.0
@@ -226,6 +238,8 @@ class Sandbox:
                     if not isinstance(upload, dict) or context is None:
                         raise ConnectionError("Thunder returned an invalid build context upload")
                     await resolved_client._upload_build_context(context, upload)
+            # Read back: the start's answer has the ID and name, not the status
+            # (building or created), the resources or the rest of ``info``.
             sandbox = await Sandbox.from_id_async(sandbox_id, client=resolved_client)
             # An API from before workspaces ignores the selector and starts the
             # sandbox in main. Stop it (below) rather than leave it where the
@@ -239,6 +253,7 @@ class Sandbox:
                 sandbox._restore_budget_sec = _restore_budget_sec(
                     sandbox._info.resources.storage_gib
                 )
+            sandbox._created_here = True
             return sandbox
         except BaseException:
             if sandbox_id:
@@ -493,11 +508,12 @@ class Sandbox:
             await self._wait_until_built()
         limit = None if timeout_sec is None else timeout_sec + self._restore_budget_sec
         deadline = None if limit is None else time.monotonic() + limit
-        if not await self._wait_for_startup(deadline):
+        if not await self._wait_for_startup_preparing(deadline):
             raise SandboxTimeoutError(
                 f"sandbox {self.id} did not become ready within {limit:g} seconds"
             )
         self._raise_unless_ready()
+        self._early_channel_started()
         return self
 
     def wait_until_ready(self, *, timeout_sec: float | None = 300) -> Sandbox:
@@ -560,9 +576,11 @@ class Sandbox:
     async def terminate_async(self, *, timeout_sec: float | None = 300) -> None:
         """Awaitable form of ``terminate``."""
         check_seconds(timeout_sec, "timeout_sec")
+        stopped = False
         try:
             deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
             if self.status.terminal:
+                stopped = True
                 return
             try:
                 await _stop_sandbox(self._client, self.id, deadline=deadline)
@@ -579,12 +597,19 @@ class Sandbox:
                         f"{timeout_sec} seconds"
                     ) from exc
                 if self.status.terminal:
+                    stopped = True
                     return
                 await _stop_sandbox(self._client, self.id, deadline=deadline)
+            stopped = True
+            self._stopped_reads()
             await self.refresh_async()
         finally:
-            # The channel is this sandbox's own; the client may be shared.
-            await self._close_connection()
+            if stopped:
+                self._stopped_reads()
+                # The channel is this sandbox's own; the client may be
+                # shared. Left open if the stop failed: calls waiting for the
+                # sandbox to start still use it.
+                await self._close_connection()
 
     def terminate(self, *, timeout_sec: float | None = 300) -> None:
         """Stop the sandbox; cancels it while queued."""
@@ -1094,8 +1119,11 @@ class Sandbox:
         """The sandbox's channel, chosen once, when the sandbox is ready, and
         kept.
 
-        Neither kind of channel reaches a sandbox before it is ready, so a
-        call made earlier first waits for its startup to end, for up to
+        A call on a sandbox this handle created, while it is still starting,
+        is sent at once through the gRPC channel, whose gateway holds it
+        until the sandbox can serve it (``_send_early``). Otherwise, a call
+        made before the sandbox is ready first waits for its startup to end,
+        and so does an early call the sandbox didn't serve: for up to
         ``CHANNEL_STARTUP_TIMEOUT_SECONDS``, plus the restore's budget for a
         sandbox this handle restored from a snapshot (the same as
         ``wait_until_ready``'s default): a queued sandbox has no scheduling
@@ -1111,7 +1139,9 @@ class Sandbox:
           container for one with an image (SSH-Docker), and SSH on the VM
           itself for one without (SSH-Host).
         """
-        if self._channel is None:
+        # A channel a startup wait kept is used only once the sandbox is
+        # checked ready here, as any other.
+        if self._channel is None or self._channel_kind is None:
             if self._channel_kind is None:
                 if self._info.status is SandboxStatus.BUILDING:
                     # The build is Thunder's to bound, as in wait_until_ready.
@@ -1120,17 +1150,107 @@ class Sandbox:
                     # A sandbox restored from a snapshot gets the restore's
                     # budget too.
                     timeout_sec = CHANNEL_STARTUP_TIMEOUT_SECONDS + self._restore_budget_sec
-                    if not await self._wait_for_startup(time.monotonic() + timeout_sec):
-                        raise SandboxTimeoutError(
-                            f"sandbox {self.id} did not become ready within {timeout_sec:g} "
-                            "seconds; to wait longer, call wait_until_ready with a longer "
-                            "timeout_sec (or None) first"
-                        )
-                self._raise_unless_ready()
+                    deadline = time.monotonic() + timeout_sec
+                    early = self._send_early(deadline, timeout_sec)
+                    if early is not None:
+                        return early
+                    if not await self._wait_for_startup_preparing(deadline):
+                        raise _startup_timeout(self.id, timeout_sec)
+                try:
+                    self._raise_unless_ready()
+                except Exception:
+                    await self._close_connection()
+                    raise
+                self._early_channel_started()
                 self._channel_kind = _channel_type(self._info)
-            # A callable, so the channel sees the info a refresh replaces.
-            self._channel = self._channel_kind(self._client, lambda: self._info)
+            if self._channel is not None and type(self._channel) is not self._channel_kind:
+                await self._close_connection()
+            if self._channel is None:  # else the wait's prepared channel
+                # A callable, so the channel sees the info a refresh replaces.
+                self._channel = self._channel_kind(self._client, lambda: self._info)
         return self._channel
+
+    def _send_early(self, deadline: float, timeout_sec: float) -> ExecutionChannel | None:
+        """The gRPC channel, sending calls at once while the sandbox starts
+        (``GRPCChannel.send_early``), for a sandbox this handle created; else
+        None, and the call waits for the sandbox to start."""
+        if not self._created_here or self._channel is not None:
+            return None
+        try:
+            channel = _grpc_channel()(self._client, lambda: self._info)
+        except Exception:  # noqa: BLE001 - the call waits for the sandbox to start instead
+            return None
+
+        def served() -> None:
+            # The API reports the sandbox ready a moment later: read it then,
+            # so ``status`` and ``info`` catch up. Nothing waits on it.
+            if self._catching_up is None:
+                self._catching_up = asyncio.ensure_future(self._catch_up(deadline))
+
+        channel.send_early(lambda: self._until_started(deadline, timeout_sec), served)
+        self._channel, self._channel_kind = channel, type(channel)
+        return channel
+
+    async def _until_started(self, deadline: float, timeout_sec: float) -> None:
+        """For a call sent early that the sandbox didn't serve: wait for the
+        sandbox to start, once for all such calls, and raise as a call on a
+        sandbox still starting does if it didn't. Then calls are no longer
+        sent early. A failed wait is made again by the next call."""
+        if self._startup is None:
+            self._startup = asyncio.ensure_future(self._wait_started(deadline, timeout_sec))
+            # Retrieved even if every call waiting on it was cancelled.
+            self._startup.add_done_callback(lambda done: done.cancelled() or done.exception())
+        startup = self._startup
+        try:
+            await asyncio.shield(startup)
+        except asyncio.CancelledError:
+            if not startup.cancelled():
+                raise  # this call was cancelled
+            raise SandboxFailedError(f"sandbox {self.id} was stopped while it started") from None
+
+    async def _wait_started(self, deadline: float, timeout_sec: float) -> None:
+        try:
+            if not await self._wait_for_startup(deadline):
+                raise _startup_timeout(self.id, timeout_sec)
+            self._raise_unless_ready()
+            if _channel_type(self._info) is not _grpc_channel():
+                # Ready, but reached over SSH (an API without gateways): the
+                # call can't go on here, and the next one takes that channel.
+                raise ConnectionError(
+                    f"sandbox {self.id} is not reached through the gateways; call again"
+                )
+        except BaseException:
+            # The next call chooses a channel again, from the sandbox's state,
+            # unless one already has (SSH, for a sandbox reached over it).
+            self._startup = None
+            if self._channel_kind is _grpc_channel():
+                self._channel_kind = None
+            raise
+
+    def _stopped_reads(self) -> None:
+        """The sandbox stopped: a read of it still out could land after the
+        stop's and report it live, so it is stopped too. Calls waiting on the
+        startup fail as stopped."""
+        for reading in (self._catching_up, self._startup):
+            if reading is not None:
+                reading.cancel()
+
+    async def _catch_up(self, deadline: float) -> None:
+        with suppress(Exception):
+            await self._wait_for_startup(deadline)
+
+    def _early_channel_started(self) -> None:
+        """The sandbox was seen ready: a channel sending calls early stops,
+        if the sandbox uses it. One reached over SSH instead (an API without
+        gateways) has the next call choose its channel again, and an early
+        call waiting for the start fail (see ``_wait_started``)."""
+        channel = self._channel
+        if channel is None or channel.name != "grpc" or not cast("GRPCChannel", channel).early:
+            return
+        if _channel_type(self._info) is type(channel):
+            cast("GRPCChannel", channel).sandbox_ready()
+        else:
+            self._channel_kind = None
 
     def _raise_unless_ready(self) -> None:
         """``SandboxFailedError``, with the sandbox's failure, unless the
@@ -1199,6 +1319,52 @@ class Sandbox:
                 return
             await _sleep_until_next_poll(None, delay, retry_after)
             delay = min(5.0, delay * 2.0)
+
+    async def _wait_for_startup_preparing(self, deadline: float | None) -> bool:
+        """``_wait_for_startup``, preparing the gRPC channel meanwhile so the
+        first call after it finds the gateways connected and, where the API
+        issues it early, the token fetched (``GRPCChannel.prepare``); once
+        the sandbox is ready, the token and a gateway are asked for at once
+        (``GRPCChannel.sandbox_ready``). The
+        channel is kept if the sandbox is ready and uses gRPC, and closed
+        otherwise: when the wait fails, times out or is cancelled, or the
+        sandbox stopped. Nothing prepared delays or fails the wait."""
+        channel = self._prepare_channel()
+        if channel is None:
+            return await self._wait_for_startup(deadline)
+        self._preparing_channel = True
+        try:
+            started = await self._wait_for_startup(deadline)
+            if (
+                self._channel is None
+                and self.status is SandboxStatus.READY
+                and _channel_type(self._info) is type(channel)
+            ):
+                channel.sandbox_ready()
+                self._channel, channel = channel, None
+            return started
+        finally:
+            self._preparing_channel = False
+            if channel is not None:
+                await channel.close()
+
+    def _prepare_channel(self) -> GRPCChannel | None:
+        """A gRPC channel preparing itself, for a startup wait about to begin,
+        or None. Before it is ready, a sandbox doesn't say which channel it
+        will use; every sandbox created with SDK 1.0 or later uses gRPC."""
+        if (
+            self._channel is not None
+            or self._channel_kind is not None
+            or self._preparing_channel
+            or self.status is not SandboxStatus.CREATED
+        ):
+            return None
+        try:
+            channel = _grpc_channel()(self._client, lambda: self._info)
+            channel.prepare()
+        except Exception:  # noqa: BLE001 - preparing is never what fails a wait
+            return None
+        return channel
 
     async def _wait_for_startup(self, deadline: float | None) -> bool:
         """Read the sandbox until it has left ``created``.
@@ -1780,7 +1946,15 @@ def _channel_type(info: SandboxInfo) -> _ChannelType:
     return SSHHostChannel
 
 
-def _grpc_channel() -> _ChannelType:
+def _startup_timeout(sandbox_id: str, timeout_sec: float) -> SandboxTimeoutError:
+    return SandboxTimeoutError(
+        f"sandbox {sandbox_id} did not become ready within {timeout_sec:g} "
+        "seconds; to wait longer, call wait_until_ready with a longer "
+        "timeout_sec (or None) first"
+    )
+
+
+def _grpc_channel() -> type[GRPCChannel]:
     # Imported here: gRPC takes a while to load, and only these use it.
     from .channels.grpc_channel import GRPCChannel
 

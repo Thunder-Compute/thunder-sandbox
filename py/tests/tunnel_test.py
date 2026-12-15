@@ -143,6 +143,7 @@ class FakeCall:
 
 class FakeChannel:
     _sandbox_id = "sbx-1"
+    early = False
 
     def __init__(self, sandbox: FakeSandbox) -> None:
         self._tokens = mock.AsyncMock()
@@ -154,6 +155,9 @@ class FakeChannel:
         connection = mock.Mock()
         connection.sandbox.Tunnel = lambda metadata: self._sandbox.call()
         yield connection, ()
+
+    def _served(self) -> None:
+        pass
 
 
 async def read_all(tunnel: Any) -> bytes:
