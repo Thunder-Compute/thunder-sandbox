@@ -758,6 +758,16 @@ class EarlyTest(unittest.IsolatedAsyncioTestCase):
         channel._tokens.get.assert_awaited_once_with(renew=True, early=True)
         channel.until_started.assert_not_awaited()
 
+    async def test_a_transfer_with_a_timeout_waits_for_the_start_first(self) -> None:
+        # Its timeout bounds the transfer, not the start.
+        assert direct is not None
+        for timeout_sec, waited in ((None, False), (30.0, True)):
+            with self.subTest(timeout_sec=timeout_sec):
+                channel = self.channel()
+                await channel._started_for(timeout_sec)
+                self.assertEqual(channel.until_started.await_count, int(waited))
+                self.assertEqual(channel.early, not waited)
+
     async def test_once_ready_a_call_is_retried_as_before(self) -> None:
         channel = self.channel(rpc_error(grpc.StatusCode.FAILED_PRECONDITION))
         channel.sandbox_ready()

@@ -1192,6 +1192,8 @@ class Sandbox:
         sent early. A failed wait is made again by the next call."""
         if self._startup is None:
             self._startup = asyncio.ensure_future(self._wait_started(deadline, timeout_sec))
+            # Retrieved even if every call waiting on it was cancelled.
+            self._startup.add_done_callback(lambda done: done.cancelled() or done.exception())
         await asyncio.shield(self._startup)
 
     async def _wait_started(self, deadline: float, timeout_sec: float) -> None:

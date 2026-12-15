@@ -684,9 +684,10 @@ class GRPCChannel(ExecutionChannel):
             on_served()
 
     async def _fall_back(self) -> None:
-        """A call sent early that the sandbox didn't serve: wait for it to
-        start through the API, which raises if it didn't, so the call is
-        sent again as on a ready sandbox."""
+        """For a call sent early that the sandbox didn't serve, or one that
+        must not be sent early: wait for the sandbox to start through the
+        API, which raises if it didn't; calls are then sent as on a ready
+        sandbox."""
         until_started = self._until_started
         if until_started is None:
             return  # another call ended the early sending meanwhile
@@ -1086,11 +1087,19 @@ class GRPCChannel(ExecutionChannel):
     # ------------------------------------------------------------ transfers
 
     async def _upload(self, request: UploadRequest) -> TransferResult:
+        await self._started_for(request.options.timeout_sec)
         return await _within(
             self._upload_now(request),
             request.options.timeout_sec,
             f"upload to sandbox {self._sandbox_id}",
         )
+
+    async def _started_for(self, timeout_sec: float | None) -> None:
+        """A transfer's ``timeout_sec`` bounds the transfer, not the sandbox's
+        start: one with a timeout, while calls are sent early, waits for the
+        sandbox to start first."""
+        if timeout_sec is not None and self.early:
+            await self._fall_back()
 
     async def _upload_now(self, request: UploadRequest) -> TransferResult:
         source = request.local_path
@@ -1153,6 +1162,7 @@ class GRPCChannel(ExecutionChannel):
                     retry.progressed()
 
     async def _download(self, request: DownloadRequest) -> TransferResult:
+        await self._started_for(request.options.timeout_sec)
         return await _within(
             self._download_now(request),
             request.options.timeout_sec,
