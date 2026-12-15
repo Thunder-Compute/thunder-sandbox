@@ -139,6 +139,9 @@ GATEWAYS_UNAVAILABLE = "sandbox_gateway_unavailable"
 SANDBOX_NOT_READY = "sandbox_not_ready"
 _RETRY_INITIAL_DELAY_SEC = 0.2
 _RETRY_MAX_DELAY_SEC = 5.0
+# A call that stayed open at least this long before it broke had reached the
+# sandbox: if a gateway still serves it, the outage clock starts again.
+_RETRY_ESTABLISHED_SEC = 5.0
 # How long one Probe may take before its gateway counts as unreachable.
 PROBE_TIMEOUT_SEC = 5.0
 # Gateways whose total round trip is within this of the lowest count as
@@ -623,22 +626,28 @@ class GRPCChannel(ExecutionChannel):
         to_gateway = max(0.0, time.monotonic() - started - reply.server_time_sec)
         return _Probe(connection, to_gateway + reply.backend_rtt_sec, reply.load, reply.serving)
 
-    async def _recover(self) -> None:
-        """After a transport failure: probe the gateway in use, and drop it, so
-        the next call chooses again, only if that probe fails too. Calls
-        still using it are left to finish, or to fail and retry, on their
+    async def _recover(self) -> bool:
+        """After a transport failure: probe the gateway in use, and drop it
+        if that probe fails too; with none in use, choose one. Return whether
+        a gateway serving the sandbox is in use afterwards. Calls still using
+        a dropped gateway are left to finish, or to fail and retry, on their
         own."""
         async with self._connect_lock:
             connection = self._connection
-            if connection is None:
-                return
-            try:
-                probe = await self._probe(connection, await self._metadata())
-            except (grpc.aio.AioRpcError, ThunderError, _GatewayUnavailable):
-                # Choosing again reports the cause.
-                probe = None
-            if probe is None or not probe.serving:
+            if connection is not None:
+                try:
+                    probe = await self._probe(connection, await self._metadata())
+                except (grpc.aio.AioRpcError, ThunderError, _GatewayUnavailable):
+                    probe = None
+                if probe is not None and probe.serving:
+                    return True
                 await self._drop(connection)
+            try:
+                self._connection = await self._select()
+            except (grpc.aio.AioRpcError, ThunderError, _GatewayUnavailable):
+                # The next call chooses again and reports the cause.
+                return False
+            return True
 
     async def _unary(self, what: str, call: Callable[[_Connection, Any], Awaitable[T]]) -> T:
         """Run ``call(connection, metadata)``, retrying transport failures; every
@@ -928,7 +937,12 @@ class _Retry:
     until ``grace_sec`` (``RETRY_GRACE_SEC``) passes without progress,
     recovering the gateway each time; ``UNAUTHENTICATED`` renews the token
     once, and again after each progress. ``resumable`` codes are retried too
-    (an upload's OUT_OF_RANGE, a download's ABORTED)."""
+    (an upload's OUT_OF_RANGE, a download's ABORTED).
+
+    An attempt that stayed open ``_RETRY_ESTABLISHED_SEC`` before it broke,
+    after which a gateway still serves the sandbox, starts the grace again:
+    a stream waiting on a quiet process, cut by one gateway restart and then
+    by another, never lost the sandbox."""
 
     def __init__(
         self,
@@ -948,6 +962,7 @@ class _Retry:
         self._since: float | None = None
         self._delay = _RETRY_INITIAL_DELAY_SEC
         self._renewed = False
+        self._attempt_started = time.monotonic()
 
     async def failed(self, exc: BaseException) -> None:
         """Return to retry, or raise what the caller should see."""
@@ -962,22 +977,26 @@ class _Retry:
                     exc = unavailable
                 else:
                     self._renewed = True
+                    self._attempt_started = time.monotonic()
                     return
             elif code not in _RETRYABLE and code not in self._resumable:
                 raise _error(exc, self._what) from exc
         elif not isinstance(exc, _GatewayUnavailable):
             raise exc
         now = time.monotonic()
-        if self._since is None:
+        established = now - self._attempt_started >= _RETRY_ESTABLISHED_SEC
+        serving = await self._channel._recover()
+        if self._since is None or (established and serving):
             self._since = now
+            self._delay = _RETRY_INITIAL_DELAY_SEC
         if now - self._since >= self._grace_sec:
             detail = exc.details() if isinstance(exc, grpc.aio.AioRpcError) else str(exc)
             raise ConnectionError(
                 f"{self._what}: the sandbox was unreachable for {self._grace_sec:.0f} seconds: {detail}"
             ) from exc
-        await self._channel._recover()
         await asyncio.sleep(self._delay + random.uniform(0.0, self._delay * 0.2))
         self._delay = min(_RETRY_MAX_DELAY_SEC, self._delay * 2.0)
+        self._attempt_started = time.monotonic()
 
 
 # ============================================================ tunnels
