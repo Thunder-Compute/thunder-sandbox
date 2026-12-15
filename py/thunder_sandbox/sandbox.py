@@ -1220,9 +1220,11 @@ class Sandbox:
                     f"sandbox {self.id} is not reached through the gateways; call again"
                 )
         except BaseException:
-            # The next call chooses a channel again, from the sandbox's state.
+            # The next call chooses a channel again, from the sandbox's state,
+            # unless one already has (SSH, for a sandbox reached over it).
             self._startup = None
-            self._channel_kind = None
+            if self._channel_kind is _grpc_channel():
+                self._channel_kind = None
             raise
 
     def _stopped_reads(self) -> None:

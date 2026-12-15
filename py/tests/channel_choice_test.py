@@ -289,10 +289,13 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
             channel = await sandbox._get_channel()
             await sandbox.wait_until_ready_async(timeout_sec=60)
             self.assertTrue(channel.early)
-            # Even once a later call has taken SSH.
-            self.assertIs(type(await sandbox._get_channel()), SSHDockerChannel)
+            # Even once a later call has taken SSH, which it keeps.
+            ssh = await sandbox._get_channel()
+            self.assertIs(type(ssh), SSHDockerChannel)
             with self.assertRaises(ConnectionError):
                 await channel._until_started()
+            self.assertIs(sandbox._channel_kind, SSHDockerChannel)
+            self.assertIs(await sandbox._get_channel(), ssh)
 
     @needs_grpc
     async def test_an_early_call_times_out_with_the_start(self) -> None:
