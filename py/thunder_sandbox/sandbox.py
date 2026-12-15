@@ -1211,7 +1211,9 @@ class Sandbox:
     async def _wait_for_startup_preparing(self, deadline: float | None) -> bool:
         """``_wait_for_startup``, preparing the gRPC channel meanwhile so the
         first call after it finds the gateways connected and, where the API
-        issues it early, the token fetched (``GRPCChannel.prepare``). The
+        issues it early, the token fetched (``GRPCChannel.prepare``); once
+        the sandbox is ready, the token and a gateway are asked for at once
+        (``GRPCChannel.sandbox_ready``). The
         channel is kept if the sandbox is ready and uses gRPC, and closed
         otherwise: when the wait fails, times out or is cancelled, or the
         sandbox stopped. Nothing prepared delays or fails the wait."""

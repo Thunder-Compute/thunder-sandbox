@@ -496,25 +496,148 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         # probed again within milliseconds, not after the call's backoff.
         assert direct is not None
         channel = self.channel([False, None], [True, None])
-        channel.sandbox_ready()
+        channel._ready_at = direct.time.monotonic()
         sleep = mock.AsyncMock()
         with mock.patch.object(direct, "_open", channel.open_), \
                 mock.patch.object(direct.asyncio, "sleep", sleep):
             chosen = await channel._select()
         self.assertEqual(chosen.address, "g0:443")
-        self.assertEqual(channel.probed, ["g0:443", "g1:443", "g0:443", "g1:443"])
+        # The unreachable gateway is no nearer to answering: not probed again.
+        self.assertEqual(channel.probed, ["g0:443", "g1:443", "g0:443"])
         (delay,), _ = sleep.await_args
         self.assertLessEqual(delay, direct._QUICK_PROBE_MAX_SEC)
 
     async def test_a_sandbox_ready_a_while_ago_backs_off_as_before(self) -> None:
         assert direct is not None
         channel = self.channel([False])
-        channel.sandbox_ready()
-        channel._ready_at -= direct.JUST_READY_SEC
+        channel._ready_at = direct.time.monotonic() - direct.JUST_READY_SEC
         with mock.patch.object(direct, "_open", channel.open_):
             with self.assertRaisesRegex(direct._GatewayUnavailable, "may still be starting"):
                 await channel._select()
         self.assertEqual(channel.probed, ["g0:443"])
+
+    def timed(self, *scripts: Any) -> Any:
+        """A channel whose gateway i answers its Probes with ``scripts[i]``,
+        in turn, the last repeated: each ``(seconds, total_sec, serving)``,
+        the answer after that many seconds, or None, never answering."""
+        assert direct is not None
+        channel = self.channel([True] * len(scripts))
+        answered = [0] * len(scripts)
+        channel.cancelled = []
+        open_ = channel.open_
+
+        def opened(address: str, gateways: Any) -> Any:
+            connection = open_(address, gateways)
+            connection.users, connection.dropped = 0, False
+            return connection
+
+        channel.open_ = opened
+
+        async def probe(connection: Any, metadata: Any) -> Any:
+            index = int(connection.address[1])
+            script = scripts[index]
+            step = script[min(answered[index], len(script) - 1)]
+            answered[index] += 1
+            channel.probed.append(connection.address)
+            try:
+                if step is None:
+                    await asyncio.Event().wait()
+                seconds, total_sec, serving = step
+                await asyncio.sleep(seconds)
+            except asyncio.CancelledError:
+                channel.cancelled.append(connection.address)
+                raise
+            return direct._Probe(connection, total_sec, 0, serving)
+
+        channel._probe = probe  # type: ignore[method-assign]
+        return channel
+
+    async def timed_select(self, channel: Any) -> Any:
+        assert direct is not None
+        with mock.patch.object(direct, "_open", channel.open_):
+            return await asyncio.wait_for(channel._select(), 5)
+
+    async def test_the_slowest_gateway_is_not_waited_for(self) -> None:
+        # A gateway's first probe of a new sandbox is slow while it connects
+        # to it: the others choose without it, and its probe is cancelled.
+        channel = self.timed([(0.0, 0.01, True)], [None])
+        chosen = await self.timed_select(channel)
+        self.assertEqual(chosen.address, "g0:443")
+        self.assertEqual(channel.cancelled, ["g1:443"])
+        chosen.channel.close.assert_not_awaited()
+
+    async def test_just_ready_a_nearer_gateway_is_waited_for_until_it_serves(self) -> None:
+        # The nearer gateway doesn't serve the sandbox yet; the farther one
+        # does. Probed again within milliseconds, the nearer one is chosen
+        # once it serves, never before.
+        assert direct is not None
+        channel = self.timed(
+            [(0.0, 0.01, False), (0.0, 0.01, False), (0.0, 0.01, True)],
+            [(0.0, 0.05, True)],
+        )
+        channel._ready_at = direct.time.monotonic()
+        chosen = await self.timed_select(channel)
+        self.assertEqual(chosen.address, "g0:443")
+        self.assertEqual(channel.probed.count("g0:443"), 3)
+
+    async def test_just_ready_a_nearer_gateway_that_never_serves_is_not_chosen(self) -> None:
+        assert direct is not None
+        channel = self.timed([(0.0, 0.01, False)], [(0.0, 0.05, True)])
+        channel._ready_at = direct.time.monotonic()
+        started = direct.time.monotonic()
+        chosen = await self.timed_select(channel)
+        self.assertEqual(chosen.address, "g1:443")
+        self.assertGreaterEqual(direct.time.monotonic() - started, direct.PREFER_NEAR_SEC)
+
+    async def test_ready_asks_for_the_token_and_a_gateway_at_once(self) -> None:
+        # The first call finds both, chosen while the caller did other things.
+        assert direct is not None
+        channel = self.timed([(0.0, 0.01, True)])
+        del channel._metadata  # the real one: the token from the API
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
+        channel._client._request = mock.AsyncMock(side_effect=lambda method, path, body=None: (
+            {"token": "t", "expiresAt": expires} if path == "/sandbox-gateway/token"
+            else {"gateways": [{"address": "g0:443"}]}
+        ))
+        with mock.patch.object(direct, "_open", channel.open_):
+            channel.sandbox_ready()
+            await asyncio.wait_for(asyncio.wait(channel._readying), 5)
+        self.assertEqual(channel._connection.address, "g0:443")
+        self.assertEqual(channel._connection.users, 0)
+        self.assertEqual(await channel._metadata(), (("authorization", "Bearer t"),))
+        paths = [call.args[1] for call in channel._client._request.await_args_list]
+        self.assertEqual(sorted(paths), ["/sandbox-gateway/gateways", "/sandbox-gateway/token"])
+        await channel.close()
+        self.assertTrue(channel._reconsidering.cancelled())
+
+    async def reconsidered(self, current_sec: float, other_sec: float) -> tuple[Any, Any]:
+        """The gateway in use, answering in ``current_sec``, with a call on
+        it, after the later comparison with one answering in ``other_sec``."""
+        assert direct is not None
+        channel = self.timed([(0.0, current_sec, True)], [(0.0, other_sec, True)])
+        current = channel.open_("g0:443", None)
+        current.users = 1
+        channel._connection = current
+        channel._gateways = direct._Gateways(("g0:443", "g1:443"), None, None)
+        with mock.patch.object(direct, "_open", channel.open_), \
+                mock.patch.object(direct, "RECONSIDER_AFTER_SEC", 0.0):
+            await asyncio.wait_for(channel._reconsider(current), 5)
+        return channel, current
+
+    async def test_a_clearly_nearer_gateway_takes_the_next_calls(self) -> None:
+        channel, current = await self.reconsidered(0.05, 0.01)
+        self.assertEqual(channel._connection.address, "g1:443")
+        channel._watch.assert_called_once_with(channel._connection)
+        # The call still on the old gateway finishes there.
+        self.assertTrue(current.dropped)
+        current.channel.close.assert_not_awaited()
+        self.assertIn(current, channel._retired)
+
+    async def test_a_gateway_about_as_near_keeps_the_calls(self) -> None:
+        channel, current = await self.reconsidered(0.05, 0.045)
+        self.assertIs(channel._connection, current)
+        self.assertFalse(current.dropped)
+        self.assertEqual(len(channel.cancelled), 0)
 
     async def listing(self, error: Exception) -> Any:
         assert direct is not None

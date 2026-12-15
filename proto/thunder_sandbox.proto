@@ -73,8 +73,10 @@ service GuestDaemon {
 // clients among the nearest and rules out a gateway far busier than the
 // rest.
 //
-// It probes again only when a call fails at the transport level and a probe
-// of its gateway fails too, or when the gateway sends GOAWAY.
+// It probes again when a call fails at the transport level and a probe of
+// its gateway fails too, when the gateway sends GOAWAY, and once a few
+// seconds after its first choice, which it makes in a hurry, moving new
+// calls to a gateway clearly nearer than the one in use.
 service Gateway {
   // Takes the same token as a GuestDaemon call for the sandbox. Fails
   // UNAVAILABLE when this gateway can't reach the sandbox.
