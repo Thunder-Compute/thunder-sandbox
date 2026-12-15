@@ -240,7 +240,7 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
 
         refused = ConnectionError("down")
         with mock.patch.object(GRPCChannel, "prepare"), \
-                mock.patch.object(GRPCChannel, "close"), \
+                mock.patch.object(GRPCChannel, "close") as close, \
                 mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup), \
                 mock.patch("thunder_sandbox.sandbox._stop_sandbox", mock.AsyncMock(side_effect=refused)):
             channel = await sandbox._get_channel()
@@ -248,8 +248,31 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             with self.assertRaises(ConnectionError):
                 await sandbox.terminate_async()
+            # Its channel is kept for it.
+            self.assertIs(sandbox._channel, channel)
+            close.assert_not_called()
             started.set()
             await waiting
+
+    @needs_grpc
+    async def test_terminating_a_sandbox_already_stopped_fails_calls_waiting_for_the_start(self) -> None:
+        sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+        sandbox._created_here = True
+
+        async def startup(deadline: float | None) -> bool:
+            await asyncio.Event().wait()
+            return True
+
+        with mock.patch.object(GRPCChannel, "prepare"), \
+                mock.patch.object(GRPCChannel, "close"), \
+                mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
+            channel = await sandbox._get_channel()
+            waiting = asyncio.ensure_future(channel._until_started())
+            await asyncio.sleep(0)
+            sandbox._info = replace(READY_VM, status=SandboxStatus.FINISHED)
+            await sandbox.terminate_async()
+            with self.assertRaisesRegex(SandboxFailedError, "stopped while it started"):
+                await waiting
 
     @needs_grpc
     async def test_waiting_until_ready_for_a_sandbox_reached_over_ssh_hands_it_over(self) -> None:
@@ -266,9 +289,10 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
             channel = await sandbox._get_channel()
             await sandbox.wait_until_ready_async(timeout_sec=60)
             self.assertTrue(channel.early)
+            # Even once a later call has taken SSH.
+            self.assertIs(type(await sandbox._get_channel()), SSHDockerChannel)
             with self.assertRaises(ConnectionError):
                 await channel._until_started()
-            self.assertIs(type(await sandbox._get_channel()), SSHDockerChannel)
 
     @needs_grpc
     async def test_an_early_call_times_out_with_the_start(self) -> None:

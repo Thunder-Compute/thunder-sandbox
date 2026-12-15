@@ -576,9 +576,11 @@ class Sandbox:
     async def terminate_async(self, *, timeout_sec: float | None = 300) -> None:
         """Awaitable form of ``terminate``."""
         check_seconds(timeout_sec, "timeout_sec")
+        stopped = False
         try:
             deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
             if self.status.terminal:
+                stopped = True
                 return
             try:
                 await _stop_sandbox(self._client, self.id, deadline=deadline)
@@ -595,18 +597,19 @@ class Sandbox:
                         f"{timeout_sec} seconds"
                     ) from exc
                 if self.status.terminal:
+                    stopped = True
                     return
                 await _stop_sandbox(self._client, self.id, deadline=deadline)
-            for reading in (self._catching_up, self._startup):
-                # Stopped: a read of the sandbox still out could land after
-                # the stop's and report it live. Calls waiting on the startup
-                # fail as stopped.
-                if reading is not None:
-                    reading.cancel()
+            stopped = True
+            self._stopped_reads()
             await self.refresh_async()
         finally:
-            # The channel is this sandbox's own; the client may be shared.
-            await self._close_connection()
+            if stopped:
+                self._stopped_reads()
+                # The channel is this sandbox's own; the client may be
+                # shared. Left open if the stop failed: calls waiting for the
+                # sandbox to start still use it.
+                await self._close_connection()
 
     def terminate(self, *, timeout_sec: float | None = 300) -> None:
         """Stop the sandbox; cancels it while queued."""
@@ -1210,7 +1213,7 @@ class Sandbox:
             if not await self._wait_for_startup(deadline):
                 raise _startup_timeout(self.id, timeout_sec)
             self._raise_unless_ready()
-            if _channel_type(self._info) is not self._channel_kind:
+            if _channel_type(self._info) is not _grpc_channel():
                 # Ready, but reached over SSH (an API without gateways): the
                 # call can't go on here, and the next one takes that channel.
                 raise ConnectionError(
@@ -1221,6 +1224,14 @@ class Sandbox:
             self._startup = None
             self._channel_kind = None
             raise
+
+    def _stopped_reads(self) -> None:
+        """The sandbox stopped: a read of it still out could land after the
+        stop's and report it live, so it is stopped too. Calls waiting on the
+        startup fail as stopped."""
+        for reading in (self._catching_up, self._startup):
+            if reading is not None:
+                reading.cancel()
 
     async def _catch_up(self, deadline: float) -> None:
         with suppress(Exception):
