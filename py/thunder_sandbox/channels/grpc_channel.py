@@ -505,17 +505,24 @@ def _band(best_sec: float) -> float:
     return best_sec + max(RTT_BAND_ABS_SEC, RTT_BAND_REL * best_sec)
 
 
-def _patience(answers: list[_Probe], *, reprobing: bool) -> float:
-    """How long after the first serving answer to choose among ``answers``
-    (at least one serving): long enough for a gateway within the round-trip
-    band of the nearest serving one to answer too. While gateways not
-    serving yet are probed again (``reprobing``), and one of them is clearly
-    nearer than every serving one, ``PREFER_NEAR_SEC``."""
-    best = min(probe.total_sec for probe in answers if probe.serving)
-    wait = _band(best) - best
-    if reprobing and best > _band(min(probe.total_sec for probe in answers)):
-        wait = max(wait, PREFER_NEAR_SEC)
-    return wait
+def _decide_at(
+    answers: dict[_Connection, tuple[_Probe, float]], first_serving: float, *, reprobing: bool
+) -> float:
+    """When, on time.monotonic(), to choose among ``answers`` (each probe
+    with when it arrived; at least one serving): the width of the nearest
+    serving gateway's round-trip band after its answer, the time a gateway
+    within that band may take to answer too. While gateways not serving yet
+    are probed again (``reprobing``) and one of them is clearly nearer than
+    every serving one, no sooner than ``PREFER_NEAR_SEC`` after the first
+    serving answer."""
+    probe, arrived = min(
+        (answer for answer in answers.values() if answer[0].serving), key=lambda answer: answer[0].total_sec
+    )
+    at = arrived + _band(probe.total_sec) - probe.total_sec
+    nearest = min(answer[0].total_sec for answer in answers.values())
+    if reprobing and probe.total_sec > _band(nearest):
+        at = max(at, first_serving + PREFER_NEAR_SEC)
+    return at
 
 
 def _choose(probes: list[_Probe], rng: random.Random | None = None) -> _Probe | None:
@@ -674,10 +681,11 @@ class GRPCChannel(ExecutionChannel):
         if self._connection is connection:
             self._connection = None
         connection.dropped = True
+        # Kept until closed, so close() finds it if this is cancelled.
+        self._retired.add(connection)
         if connection.users == 0:
             await connection.channel.close(grace=None)
-        else:
-            self._retired.add(connection)
+            self._retired.discard(connection)
 
     @contextlib.asynccontextmanager
     async def _using(self) -> AsyncIterator[tuple[_Connection, tuple[tuple[str, str], ...]]]:
@@ -720,13 +728,15 @@ class GRPCChannel(ExecutionChannel):
         sandbox), and the refusals.
 
         All are probed at once, and the choice is made without waiting for
-        the slowest: once a gateway serves the sandbox, the others get
-        ``_patience`` to answer too, and those still out are cancelled. For
+        the slowest: once a gateway serves the sandbox, the others get until
+        ``_decide_at`` to answer too, and those still out are cancelled. For
         ``quick_sec``, a gateway that answers but doesn't serve the sandbox
-        yet is probed again after ``_QUICK_PROBE_*``; an unreachable one is no
+        yet is probed again after ``_QUICK_PROBE_*``, and its answer kept if
+        one of those probes goes unanswered; one that never answered is no
         nearer to answering, and isn't. A refusal stops the probing again:
         it is the answer only if no gateway serves the sandbox."""
-        answers: dict[_Connection, _Probe] = {}
+        # Each gateway's latest answer, and when it arrived.
+        answers: dict[_Connection, tuple[_Probe, float]] = {}
         refusals: list[BaseException] = []
         pending: dict[asyncio.Task[_Probe | None], _Connection] = {}
         delays: dict[_Connection, float] = {}
@@ -743,24 +753,27 @@ class GRPCChannel(ExecutionChannel):
                 timeout = None
                 if first_serving is not None:
                     reprobing = not refusals and time.monotonic() < quick_until
-                    patience = _patience(list(answers.values()), reprobing=reprobing)
-                    timeout = first_serving + patience - time.monotonic()
+                    timeout = _decide_at(answers, first_serving, reprobing=reprobing) - time.monotonic()
                     if timeout <= 0:
                         break
                 done, _ = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
                 now = time.monotonic()
                 for task in done:
                     connection = pending.pop(task)
-                    answers.pop(connection, None)
                     try:
                         answer = task.result()
                     except Exception as exc:  # noqa: BLE001 - a refusal, raised by the caller if nothing serves
+                        answers.pop(connection, None)
                         refusals.append(exc)
                         continue
                     if answer is None:
-                        continue
-                    answers[connection] = answer
-                    if answer.serving:
+                        # A gateway that answered before (not serving yet)
+                        # keeps that answer, and is probed again.
+                        if connection not in answers:
+                            continue
+                    else:
+                        answers[connection] = (answer, now)
+                    if answer is not None and answer.serving:
                         if first_serving is None:
                             first_serving = now
                     elif not refusals and now < quick_until:
@@ -772,7 +785,7 @@ class GRPCChannel(ExecutionChannel):
                 task.cancel()
             if pending:
                 await asyncio.wait(pending)
-        return _choose(list(answers.values())), refusals
+        return _choose([probe for probe, _ in answers.values()]), refusals
 
     async def _probe_after(
         self, delay: float, connection: _Connection, metadata: tuple[tuple[str, str], ...]

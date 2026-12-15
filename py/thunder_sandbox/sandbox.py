@@ -1118,7 +1118,9 @@ class Sandbox:
           container for one with an image (SSH-Docker), and SSH on the VM
           itself for one without (SSH-Host).
         """
-        if self._channel is None:
+        # A channel a startup wait kept is used only once the sandbox is
+        # checked ready here, as any other.
+        if self._channel is None or self._channel_kind is None:
             if self._channel_kind is None:
                 if self._info.status is SandboxStatus.BUILDING:
                     # The build is Thunder's to bound, as in wait_until_ready.
@@ -1133,8 +1135,14 @@ class Sandbox:
                             "seconds; to wait longer, call wait_until_ready with a longer "
                             "timeout_sec (or None) first"
                         )
-                self._raise_unless_ready()
+                try:
+                    self._raise_unless_ready()
+                except Exception:
+                    await self._close_connection()
+                    raise
                 self._channel_kind = _channel_type(self._info)
+            if self._channel is not None and type(self._channel) is not self._channel_kind:
+                await self._close_connection()
             if self._channel is None:  # else the wait's prepared channel
                 # A callable, so the channel sees the info a refresh replaces.
                 self._channel = self._channel_kind(self._client, lambda: self._info)
@@ -1229,7 +1237,6 @@ class Sandbox:
                 and _channel_type(self._info) is type(channel)
             ):
                 channel.sandbox_ready()
-                self._channel_kind = type(channel)
                 self._channel, channel = channel, None
             return started
         finally:

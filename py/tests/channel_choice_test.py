@@ -123,6 +123,28 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
                 if kept:
                     self.assertIsNotNone(sandbox._channel._ready_at)
 
+    @needs_grpc
+    async def test_a_channel_kept_by_the_wait_is_not_used_once_the_sandbox_stopped(self) -> None:
+        # Stopped between the wait and the first call: the call fails as on
+        # any stopped sandbox, and the kept channel is closed.
+        sandbox = self.sandbox(status=SandboxStatus.CREATED)
+
+        async def startup(deadline: float | None) -> bool:
+            sandbox._info = READY_VM
+            return True
+
+        with mock.patch.object(GRPCChannel, "prepare"), \
+                mock.patch.object(GRPCChannel, "sandbox_ready"), \
+                mock.patch.object(GRPCChannel, "close") as close, \
+                mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
+            await sandbox.wait_until_ready_async(timeout_sec=60)
+            self.assertIs(type(sandbox._channel), GRPCChannel)
+            sandbox._info = replace(READY_VM, status=SandboxStatus.FINISHED)
+            with self.assertRaises(SandboxFailedError):
+                await sandbox._get_channel()
+        close.assert_awaited_once()
+        self.assertIsNone(sandbox._channel)
+
     async def test_a_sandbox_still_starting_times_out(self) -> None:
         # A queued sandbox has no scheduling timeout, so the wait has its own.
         sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False, queued=True)
