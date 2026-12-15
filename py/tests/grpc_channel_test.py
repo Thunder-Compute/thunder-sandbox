@@ -694,6 +694,19 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(await direct._nearest_by_handshake([connection]), connection)
         self.assertEqual(asked, [123.0])
 
+    async def test_a_gateway_connected_long_ago_is_chosen_at_once(self) -> None:
+        # Its band ended long ago: a gateway still connecting isn't waited for.
+        assert direct is not None
+        now = direct.time.monotonic()
+        connected, connecting = mock.Mock(opened_at=now - 10.0), mock.Mock(opened_at=now - 10.0)
+        connected.handshake = asyncio.ensure_future(asyncio.sleep(0, result=0.05))
+        connecting.handshake = asyncio.ensure_future(asyncio.sleep(3600))
+        try:
+            chosen = await asyncio.wait_for(direct._nearest_by_handshake([connected, connecting]), 1)
+        finally:
+            connecting.handshake.cancel()
+        self.assertIs(chosen, connected)
+
     async def test_early_no_gateway_connecting_is_unavailable(self) -> None:
         # The call then waits for the sandbox to start, as before.
         assert direct is not None

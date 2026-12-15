@@ -565,22 +565,24 @@ async def _nearest_by_handshake(connections: list[_Connection]) -> _Connection |
             connection.handshake = task
         pending[task] = connection
     timed: list[tuple[float, _Connection]] = []
-    deadline: float | None = None
     while pending:
-        timeout = None if deadline is None else deadline - time.monotonic()
-        if timeout is not None and timeout <= 0:
-            break
+        timeout = None
+        if timed:
+            # Those still connecting count while they could yet fall within
+            # the band of the nearest so far, on the clock the handshakes
+            # are timed on: from when the connections started.
+            best, nearest = min(timed, key=lambda answer: answer[0])
+            timeout = nearest.opened_at + _band(best) - time.monotonic()
+            if timeout <= 0:
+                break
         done, _ = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         if not done:
             break
         for task in done:
             connection = pending.pop(task)
             seconds = task.result()
-            if seconds is None:
-                continue
-            timed.append((seconds, connection))
-            if deadline is None:
-                deadline = time.monotonic() + _band(seconds) - seconds
+            if seconds is not None:
+                timed.append((seconds, connection))
     if not timed:
         return None
     return min(timed, key=lambda answer: answer[0])[1]
