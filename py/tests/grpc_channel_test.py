@@ -434,7 +434,6 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         channel._metadata = mock.AsyncMock(return_value=())  # type: ignore[method-assign]
         channel._watch = mock.Mock()  # type: ignore[method-assign]
         channel.probed = []
-        channel.timeouts = []
 
         def open_(address: str, gateways: Any) -> Any:
             connection = mock.Mock(address=address)
@@ -442,9 +441,8 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
             connection.channel.get_state.return_value = grpc.ChannelConnectivity.READY
             return connection
 
-        async def probe(connection: Any, metadata: Any, timeout: float = 0.0) -> Any:
+        async def probe(connection: Any, metadata: Any) -> Any:
             channel.probed.append(connection.address)
-            channel.timeouts.append(timeout)
             round_ = rounds[0] if len(rounds) == 1 else rounds[len(channel.probed) > len(rounds[0])]
             answer = round_[int(connection.address[1])]
             if isinstance(answer, BaseException):
@@ -559,7 +557,7 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
 
         channel.open_ = opened
 
-        async def probe(connection: Any, metadata: Any, timeout: float = 0.0) -> Any:
+        async def probe(connection: Any, metadata: Any) -> Any:
             index = int(connection.address[1])
             script = scripts[index]
             step = script[min(answered[index], len(script) - 1)]
@@ -636,24 +634,55 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         await channel.close()
         self.assertTrue(channel._reconsidering.cancelled())
 
-    async def test_early_the_nearest_answering_gateway_is_chosen_though_not_serving(self) -> None:
-        # A starting sandbox is served by no gateway yet: the nearest is
-        # chosen by its round trip alone, probed with the short deadline.
+    async def early_select(self, *handshakes: Any) -> Any:
+        """``_select`` while the sandbox starts, gateway i's handshakes taking
+        ``handshakes[i]`` seconds (None: never connecting)."""
         assert direct is not None
-        channel = self.timed([(0.0, 0.01, False)], [(0.0, 0.05, True)])
+        channel = self.channel([True] * len(handshakes))
         channel._until_started = mock.AsyncMock()
-        chosen = await self.timed_select(channel)
-        self.assertEqual(chosen.address, "g0:443")
-        self.assertEqual(channel.probed.count("g0:443"), 1)
 
-    async def test_early_no_gateway_answering_in_time_is_unavailable(self) -> None:
+        async def handshake(connection_channel: Any) -> Any:
+            seconds = handshakes[int(connection_channel.address[1])]
+            if seconds is None:
+                await asyncio.sleep(3600)
+            await asyncio.sleep(seconds)
+            return seconds
+
+        open_ = channel.open_
+
+        def opened(address: str, gateways: Any) -> Any:
+            connection = open_(address, gateways)
+            connection.channel.address = address
+            return connection
+
+        with mock.patch.object(direct, "_open", opened), \
+                mock.patch.object(direct, "_handshake_sec", handshake):
+            chosen = await asyncio.wait_for(channel._select(), 5)
+        return channel, chosen
+
+    async def test_early_the_nearest_by_its_handshakes_is_chosen_without_probing(self) -> None:
+        # No gateway can probe a sandbox that hasn't reached it yet; the
+        # slowest to connect isn't waited for.
+        channel, chosen = await self.early_select(0.05, 0.01, None)
+        self.assertEqual(chosen.address, "g1:443")
+        self.assertEqual(channel.probed, [])
+        chosen.channel.close.assert_not_awaited()
+        channel._watch.assert_called_once_with(chosen)
+
+    async def test_early_no_gateway_connecting_is_unavailable(self) -> None:
+        # The call then waits for the sandbox to start, as before.
         assert direct is not None
-        channel = self.channel([None, None])
+
+        async def never(channel: Any) -> None:
+            return None
+
+        channel = self.channel([True, True])
         channel._until_started = mock.AsyncMock()
-        with mock.patch.object(direct, "_open", channel.open_):
+        with mock.patch.object(direct, "_open", channel.open_), \
+                mock.patch.object(direct, "_handshake_sec", never):
             with self.assertRaises(direct._GatewayUnavailable):
                 await channel._select()
-        self.assertEqual(channel.timeouts, [direct.EARLY_PROBE_TIMEOUT_SEC] * 2)
+        self.assertEqual(channel.probed, [])
 
     async def reconsidered(self, current_sec: float, other_sec: float) -> tuple[Any, Any]:
         """The gateway in use, answering in ``current_sec``, with a call on

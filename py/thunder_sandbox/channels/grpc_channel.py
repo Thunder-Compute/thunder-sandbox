@@ -60,14 +60,16 @@ its own.
 
 A call made while the sandbox it created is still starting doesn't wait to
 hear from the API that it is ready (``send_early``): it goes to a gateway at
-once, and the gateway holds it until the sandbox can serve it. Until then a
-gateway reports not serving the sandbox, so the gateway is chosen by round
-trip alone, with a short probe deadline (``EARLY_PROBE_TIMEOUT_SEC``). The
-first call the sandbox answers ends this. Any other outcome (the sandbox
-failed or stopped, the gateway gave up holding it, a gateway that doesn't
-hold calls for a starting sandbox) has the call wait for the sandbox to
-start as before, through the API, which raises why it didn't; then the call
-is sent again under the same IDs.
+once, and the gateway holds it until the sandbox can serve it. A gateway
+can't answer a probe for a sandbox that hasn't reached it yet, so the
+gateway is chosen without one: the one whose connection completed its TCP
+and TLS handshakes first, the nearest by that measure (``_handshake_sec``).
+The first call the sandbox answers ends this, and from then on gateways are
+compared by probing, as above. Any other outcome (the sandbox failed or
+stopped, the gateway gave up holding it, a gateway that doesn't hold calls
+for a starting sandbox) has the call wait for the sandbox to start as
+before, through the API, which raises why it didn't; then the call is sent
+again under the same IDs.
 
 ``Sandbox`` uses it for every sandbox created with SDK 1.0 or later: once it
 is ready, or at once for a call on a sandbox it created that is still
@@ -91,7 +93,7 @@ import time
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar
@@ -174,10 +176,6 @@ _RETRY_INITIAL_DELAY_SEC = 0.2
 _RETRY_MAX_DELAY_SEC = 5.0
 # How long one Probe may take before its gateway counts as unreachable.
 PROBE_TIMEOUT_SEC = 5.0
-# The same for a sandbox still starting, once connected: a gateway answers
-# within half of it, with its round trip to the sandbox, and one that doesn't
-# leaves the call to wait for the sandbox to start through the API.
-EARLY_PROBE_TIMEOUT_SEC = 0.3
 # Gateways whose total round trip is within this of the lowest count as
 # equally near: max(RTT_BAND_ABS_SEC, RTT_BAND_REL × the lowest). A single
 # probe can't tell closer differences apart from noise.
@@ -453,6 +451,9 @@ class _Connection:
     dropped: bool = False
     # Notices the gateway letting the connection go; see ``_watch``.
     watcher: asyncio.Task[None] | None = None
+    # How long its TCP and TLS handshakes took, from ``_open_all``: None if
+    # it didn't connect within PROBE_TIMEOUT_SEC.
+    handshake: asyncio.Task[float | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -527,7 +528,48 @@ def _open_all(gateways: _Gateways) -> list[_Connection]:
     connections = [_open(address, gateways) for address in gateways.addresses]
     for connection in connections:
         connection.channel.get_state(try_to_connect=True)
+        connection.handshake = asyncio.ensure_future(_handshake_sec(connection.channel))
     return connections
+
+
+async def _handshake_sec(channel: grpc.aio.Channel) -> float | None:
+    """How long ``channel``, just told to connect, takes to: the TCP and TLS
+    handshakes, a few round trips to its gateway. None if it doesn't within
+    ``PROBE_TIMEOUT_SEC``, or is closed first."""
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(channel.channel_ready(), PROBE_TIMEOUT_SEC)
+    except Exception:  # noqa: BLE001 - a timeout, or a channel closed meanwhile
+        return None
+    return time.monotonic() - started
+
+
+async def _nearest_by_handshake(connections: list[_Connection]) -> _Connection | None:
+    """For a sandbox no gateway can probe yet: the connection whose
+    handshakes took least, of those done within the round-trip band of the
+    first (see ``_band``); None if none connected. Doesn't wait for the
+    slowest."""
+    pending = {c.handshake: c for c in connections if c.handshake is not None}
+    timed: list[tuple[float, _Connection]] = []
+    deadline: float | None = None
+    while pending:
+        timeout = None if deadline is None else deadline - time.monotonic()
+        if timeout is not None and timeout <= 0:
+            break
+        done, _ = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            break
+        for task in done:
+            connection = pending.pop(task)
+            seconds = task.result()
+            if seconds is None:
+                continue
+            timed.append((seconds, connection))
+            if deadline is None:
+                deadline = time.monotonic() + _band(seconds) - seconds
+    if not timed:
+        return None
+    return min(timed, key=lambda answer: answer[0])[1]
 
 
 def _band(best_sec: float) -> float:
@@ -811,7 +853,6 @@ class GRPCChannel(ExecutionChannel):
         metadata: tuple[tuple[str, str], ...],
         *,
         quick_sec: float = 0.0,
-        early: bool = False,
     ) -> tuple[_Probe | None, list[BaseException]]:
         """The gateway chosen among ``connections`` (None if none serves the
         sandbox), and the refusals.
@@ -823,11 +864,7 @@ class GRPCChannel(ExecutionChannel):
         yet is probed again after ``_QUICK_PROBE_*``, and its answer kept if
         one of those probes goes unanswered; one that never answered is no
         nearer to answering, and isn't. A refusal stops the probing again:
-        it is the answer only if no gateway serves the sandbox.
-
-        ``early``, for a sandbox still starting, which no gateway serves yet:
-        every gateway that answers within ``EARLY_PROBE_TIMEOUT_SEC`` counts
-        as serving it, so the nearest is chosen."""
+        it is the answer only if no gateway serves the sandbox."""
         # Each gateway's latest answer, and when it arrived.
         answers: dict[_Connection, tuple[_Probe, float]] = {}
         refusals: list[BaseException] = []
@@ -835,7 +872,7 @@ class GRPCChannel(ExecutionChannel):
         delays: dict[_Connection, float] = {}
 
         def probe(connection: _Connection, delay: float = 0.0) -> None:
-            pending[asyncio.ensure_future(self._probe_after(delay, connection, metadata, early))] = connection
+            pending[asyncio.ensure_future(self._probe_after(delay, connection, metadata))] = connection
 
         for connection in connections:
             probe(connection)
@@ -881,14 +918,11 @@ class GRPCChannel(ExecutionChannel):
         return _choose([probe for probe, _ in answers.values()]), refusals
 
     async def _probe_after(
-        self, delay: float, connection: _Connection, metadata: tuple[tuple[str, str], ...], early: bool
+        self, delay: float, connection: _Connection, metadata: tuple[tuple[str, str], ...]
     ) -> _Probe | None:
         if delay > 0:
             await asyncio.sleep(delay)
-        if not early:
-            return await self._probe(connection, metadata)
-        answer = await self._probe(connection, metadata, timeout=EARLY_PROBE_TIMEOUT_SEC)
-        return None if answer is None else replace(answer, serving=True)
+        return await self._probe(connection, metadata)
 
     async def _select(self) -> _Connection:
         prepared = await self._take_prepared()
@@ -898,16 +932,15 @@ class GRPCChannel(ExecutionChannel):
             # Connecting while the token is fetched.
             gateways = await self._list_gateways()
             connections = _open_all(gateways)
+        if self.early:
+            return await self._select_early(gateways, connections)
         chosen: _Probe | None = None
-        early = self.early
-        quick_sec = JUST_READY_SEC if self._just_ready() and not early else 0.0
+        quick_sec = JUST_READY_SEC if self._just_ready() else 0.0
         try:
             metadata = await self._metadata()
             # A gateway that refused, while another serves the sandbox, is
             # left out: a refusal is the answer only when no gateway serves it.
-            chosen, refusals = await self._probe_all(
-                connections, metadata, quick_sec=quick_sec, early=early
-            )
+            chosen, refusals = await self._probe_all(connections, metadata, quick_sec=quick_sec)
         finally:
             for connection in connections:
                 if chosen is None or connection is not chosen.connection:
@@ -923,6 +956,24 @@ class GRPCChannel(ExecutionChannel):
         self._gateways = gateways
         self._watch(chosen.connection)
         return chosen.connection
+
+    async def _select_early(self, gateways: _Gateways, connections: list[_Connection]) -> _Connection:
+        """The gateway for calls sent while the sandbox starts: no gateway can
+        probe it yet (one waits for the sandbox to reach it first), so the
+        nearest by its handshakes, without probing. The call that follows
+        is held there until the sandbox can serve it."""
+        chosen: _Connection | None = None
+        try:
+            chosen = await _nearest_by_handshake(connections)
+        finally:
+            for connection in connections:
+                if connection is not chosen:
+                    await connection.channel.close(grace=None)
+        if chosen is None:
+            raise _GatewayUnavailable(f"sandbox {self._sandbox_id}: no gateway could be connected to")
+        self._gateways = gateways
+        self._watch(chosen)
+        return chosen
 
     async def _reconsider(self, current: _Connection) -> None:
         """Once, ``RECONSIDER_AFTER_SEC`` after the first choice: probe every
@@ -987,15 +1038,12 @@ class GRPCChannel(ExecutionChannel):
         self,
         connection: _Connection,
         metadata: tuple[tuple[str, str], ...],
-        *,
-        timeout: float = PROBE_TIMEOUT_SEC,
     ) -> _Probe | None:
         """One gateway's Probe for this sandbox, or None if it can't be reached
-        in time: connected within ``PROBE_TIMEOUT_SEC``, and answering within
-        ``timeout`` of that. A refusal every gateway would give
+        in time. A refusal every gateway would give
         (``_PROBE_REFUSALS``) is raised as it came: the caller's retry renews
         a refused token, and fails at once for a sandbox that is gone or has
-        ended (unless calls are sent early: see ``_Retry``). The connection
+        ended. The connection
         is left open: other calls may be using it, and the caller decides what
         becomes of it.
 
@@ -1011,7 +1059,7 @@ class GRPCChannel(ExecutionChannel):
             reply = await connection.gateway.Probe(
                 pb.ProbeRequest(sandbox_id=self._sandbox_id),
                 metadata=metadata,
-                timeout=min(timeout, max(0.0, deadline - started)),
+                timeout=max(0.0, deadline - started),
             )
         except grpc.aio.AioRpcError as exc:
             if exc.code() in _PROBE_REFUSALS:
