@@ -451,8 +451,10 @@ class _Connection:
     dropped: bool = False
     # Notices the gateway letting the connection go; see ``_watch``.
     watcher: asyncio.Task[None] | None = None
-    # How long its TCP and TLS handshakes took, from ``_open_all``: None if
-    # it didn't connect within PROBE_TIMEOUT_SEC.
+    # From ``_open_all``: when it started connecting (time.monotonic()), and
+    # how long its TCP and TLS handshakes took from then (None: not done
+    # within PROBE_TIMEOUT_SEC).
+    opened_at: float = 0.0
     handshake: asyncio.Task[float | None] | None = None
 
 
@@ -525,18 +527,20 @@ def _open(address: str, gateways: _Gateways) -> _Connection:
 def _open_all(gateways: _Gateways) -> list[_Connection]:
     """A connection to every gateway, each already connecting: the TCP and
     TLS handshakes go on while the caller does other things."""
+    opened_at = time.monotonic()
     connections = [_open(address, gateways) for address in gateways.addresses]
     for connection in connections:
         connection.channel.get_state(try_to_connect=True)
-        connection.handshake = asyncio.ensure_future(_handshake_sec(connection.channel))
+        connection.opened_at = opened_at
+        connection.handshake = asyncio.ensure_future(_handshake_sec(connection.channel, opened_at))
     return connections
 
 
-async def _handshake_sec(channel: grpc.aio.Channel) -> float | None:
-    """How long ``channel``, just told to connect, takes to: the TCP and TLS
-    handshakes, a few round trips to its gateway. None if it doesn't within
-    ``PROBE_TIMEOUT_SEC``, or is closed first."""
-    started = time.monotonic()
+async def _handshake_sec(channel: grpc.aio.Channel, started: float) -> float | None:
+    """How long after ``started`` (time.monotonic()), when it was told to
+    connect, ``channel`` is connected: the TCP and TLS handshakes, a few
+    round trips to its gateway. None if it isn't within ``PROBE_TIMEOUT_SEC``
+    from now, or is closed first."""
     try:
         await asyncio.wait_for(channel.channel_ready(), PROBE_TIMEOUT_SEC)
     except Exception:  # noqa: BLE001 - a timeout, or a channel closed meanwhile
@@ -548,8 +552,18 @@ async def _nearest_by_handshake(connections: list[_Connection]) -> _Connection |
     """For a sandbox no gateway can probe yet: the connection whose
     handshakes took least, of those done within the round-trip band of the
     first (see ``_band``); None if none connected. Doesn't wait for the
-    slowest."""
-    pending = {c.handshake: c for c in connections if c.handshake is not None}
+    slowest. One that hadn't connected in time when last asked (as after a
+    first call that came long after ``prepare``) is waited for again, its
+    time still counted from when it started connecting."""
+    pending: dict[asyncio.Task[float | None], _Connection] = {}
+    for connection in connections:
+        task = connection.handshake
+        if task is None:
+            continue
+        if task.done() and task.result() is None:
+            task = asyncio.ensure_future(_handshake_sec(connection.channel, connection.opened_at))
+            connection.handshake = task
+        pending[task] = connection
     timed: list[tuple[float, _Connection]] = []
     deadline: float | None = None
     while pending:

@@ -641,7 +641,7 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         channel = self.channel([True] * len(handshakes))
         channel._until_started = mock.AsyncMock()
 
-        async def handshake(connection_channel: Any) -> Any:
+        async def handshake(connection_channel: Any, started: float) -> Any:
             seconds = handshakes[int(connection_channel.address[1])]
             if seconds is None:
                 await asyncio.sleep(3600)
@@ -669,11 +669,36 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         chosen.channel.close.assert_not_awaited()
         channel._watch.assert_called_once_with(chosen)
 
+    async def test_a_handshake_counts_from_when_it_started_connecting(self) -> None:
+        # One connected before it was asked about isn't any nearer for it.
+        assert direct is not None
+        channel = mock.Mock()
+        channel.channel_ready = mock.AsyncMock()
+        seconds = await direct._handshake_sec(channel, direct.time.monotonic() - 1.0)
+        self.assertGreaterEqual(seconds, 1.0)
+
+    async def test_a_handshake_that_timed_out_is_waited_for_again(self) -> None:
+        # The first call can come long after the connections were opened.
+        assert direct is not None
+        connection = mock.Mock(opened_at=123.0)
+        timed_out = asyncio.ensure_future(asyncio.sleep(0, result=None))
+        await timed_out
+        connection.handshake = timed_out
+        asked: list[float] = []
+
+        async def handshake(channel: Any, started: float) -> float:
+            asked.append(started)
+            return 0.02
+
+        with mock.patch.object(direct, "_handshake_sec", handshake):
+            self.assertIs(await direct._nearest_by_handshake([connection]), connection)
+        self.assertEqual(asked, [123.0])
+
     async def test_early_no_gateway_connecting_is_unavailable(self) -> None:
         # The call then waits for the sandbox to start, as before.
         assert direct is not None
 
-        async def never(channel: Any) -> None:
+        async def never(channel: Any, started: float) -> None:
             return None
 
         channel = self.channel([True, True])
