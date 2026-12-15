@@ -58,9 +58,21 @@ wasn't issued early, and a gateway is chosen, in the background, while the
 caller goes on; the first call waits for that choice rather than making
 its own.
 
-``Sandbox`` uses it, once a sandbox is ready, for every sandbox created with
-SDK 1.0 or later, and prepares it while waiting for a sandbox to start.
-Sandboxes from before SDK 1.0 use the deprecated SSH channels.
+A call made while the sandbox it created is still starting doesn't wait to
+hear from the API that it is ready (``send_early``): it goes to a gateway at
+once, and the gateway holds it until the sandbox can serve it. Until then a
+gateway reports not serving the sandbox, so the gateway is chosen by round
+trip alone, with a short probe deadline (``EARLY_PROBE_TIMEOUT_SEC``). The
+first call the sandbox answers ends this. Any other outcome (the sandbox
+failed or stopped, the gateway gave up holding it, a gateway that doesn't
+hold calls for a starting sandbox) has the call wait for the sandbox to
+start as before, through the API, which raises why it didn't; then the call
+is sent again under the same IDs.
+
+``Sandbox`` uses it for every sandbox created with SDK 1.0 or later: once it
+is ready, or at once for a call on a sandbox it created that is still
+starting. It prepares it while waiting for a sandbox to start. Sandboxes
+from before SDK 1.0 use the deprecated SSH channels.
 """
 
 from __future__ import annotations
@@ -79,7 +91,7 @@ import time
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar
@@ -162,6 +174,10 @@ _RETRY_INITIAL_DELAY_SEC = 0.2
 _RETRY_MAX_DELAY_SEC = 5.0
 # How long one Probe may take before its gateway counts as unreachable.
 PROBE_TIMEOUT_SEC = 5.0
+# The same for a sandbox still starting, once connected: a gateway answers
+# within half of it, with its round trip to the sandbox, and one that doesn't
+# leaves the call to wait for the sandbox to start through the API.
+EARLY_PROBE_TIMEOUT_SEC = 0.3
 # Gateways whose total round trip is within this of the lowest count as
 # equally near: max(RTT_BAND_ABS_SEC, RTT_BAND_REL × the lowest). A single
 # probe can't tell closer differences apart from noise.
@@ -268,13 +284,16 @@ async def _api_request(
     method: str,
     path: str,
     body: dict[str, object] | None = None,
+    *,
+    check_stopped: bool = True,
 ) -> dict[str, Any]:
     """A request to Thunder's API that a call needs before it reaches the
     sandbox (a gateway token, the gateway list). What may pass is raised as
     ``_GatewayUnavailable``, so the call retries it within its grace period
     rather than failing at once: the API unreachable or unavailable, its rate
     limit, and the sandbox not ready. A sandbox that has stopped raises
-    ``SandboxFailedError`` instead."""
+    ``SandboxFailedError`` instead, if ``check_stopped``; a call sent early
+    leaves that to its wait for the sandbox to start, which says why."""
     try:
         return await client._request(method, path, body)
     except (ConnectionError, ServiceUnavailableError, RateLimitError) as exc:
@@ -283,7 +302,7 @@ async def _api_request(
         if exc.code != SANDBOX_NOT_READY:
             raise
         sandbox_id = info().id
-        if await _stopped(client, sandbox_id):
+        if check_stopped and await _stopped(client, sandbox_id):
             raise SandboxFailedError(f"sandbox {sandbox_id} is no longer running") from exc
         raise _GatewayUnavailable(f"sandbox {sandbox_id} is not ready: {exc}") from exc
 
@@ -351,14 +370,15 @@ class _TokenSource:
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
 
-    async def get(self, *, renew: bool = False) -> str:
+    async def get(self, *, renew: bool = False, early: bool = False) -> str:
         """The token; ``renew`` fetches a new one, as after a refusal. A
         scheduled renewal that can't be made yet keeps the current token while
-        it is still valid, and the next call tries again."""
+        it is still valid, and the next call tries again. ``early``: for a
+        call sent before the sandbox is known ready (see ``_api_request``)."""
         async with self._lock:
             if self._token is None or renew or time.monotonic() >= self._renew_at:
                 try:
-                    await self._fetch()
+                    await self._fetch(early=early)
                 except _GatewayUnavailable:
                     if renew or self._token is None or time.monotonic() >= self._expires_at:
                         raise
@@ -375,7 +395,7 @@ class _TokenSource:
                 with contextlib.suppress(Exception):
                     await self._fetch(ahead=True)
 
-    async def _fetch(self, *, ahead: bool = False) -> None:
+    async def _fetch(self, *, ahead: bool = False, early: bool = False) -> None:
         info = self._info()
         body: dict[str, object] = {"sandboxId": info.id}
         if info.workspace_id != MAIN_WORKSPACE_ID:
@@ -386,7 +406,9 @@ class _TokenSource:
             # starting is expected here, and needs no check that it stopped.
             response = await self._client._request("POST", path, body)
         else:
-            response = await _api_request(self._client, self._info, "POST", path, body)
+            response = await _api_request(
+                self._client, self._info, "POST", path, body, check_stopped=not early
+            )
         token = response.get("token")
         if not isinstance(token, str) or not token:
             raise SandboxFailedError("Thunder did not return a gateway token")
@@ -599,6 +621,29 @@ class GRPCChannel(ExecutionChannel):
         # comparison of the gateways (see _reconsider).
         self._gateways: _Gateways | None = None
         self._reconsidering: asyncio.Task[None] | None = None
+        # While calls are sent early (see send_early): how a call the sandbox
+        # didn't serve waits for it to start, and what to tell once it has
+        # served one.
+        self._until_started: Callable[[], Awaitable[None]] | None = None
+        self._on_served: Callable[[], None] | None = None
+
+    @property
+    def early(self) -> bool:
+        """Whether calls are sent before the sandbox is known to be ready."""
+        return self._until_started is not None
+
+    def send_early(
+        self, until_started: Callable[[], Awaitable[None]], on_served: Callable[[], None]
+    ) -> None:
+        """Send calls at once, while the sandbox is still starting: the gateway
+        holds a call until the sandbox can serve it. The first call the
+        sandbox answers ends this, and ``on_served`` is called. A call that
+        fails otherwise awaits ``until_started``, which waits for the sandbox
+        to start through the API and raises if it didn't, and is then sent
+        again, under the same IDs; this ends it too. Prepares the channel
+        (``prepare``) for the first call."""
+        self._until_started, self._on_served = until_started, on_served
+        self.prepare()
 
     def prepare(self) -> None:
         """Start, in the background, what the first call needs, while the
@@ -616,13 +661,38 @@ class GRPCChannel(ExecutionChannel):
         couldn't get it, is asked for at once, and a gateway chosen, in the
         background, so the first call finds both. For ``JUST_READY_SEC``, a
         gateway not serving the sandbox yet is probed again at once. Anything
-        that fails here is done again by the first call."""
+        that fails here is done again by the first call. Calls are no longer
+        sent early (``send_early``)."""
+        self._until_started = self._on_served = None
         self._ready_at = time.monotonic()
         if self._readying is None:
             self._readying = (
                 asyncio.ensure_future(self._tokens.prefetch()),
                 asyncio.ensure_future(self._choose_now()),
             )
+        self._start_reconsidering()
+
+    def _served(self) -> None:
+        """A call was served: if calls were sent early, the sandbox is ready."""
+        if self._until_started is None:
+            return
+        on_served = self._on_served
+        self._until_started = self._on_served = None
+        self._ready_at = time.monotonic()
+        self._start_reconsidering()
+        if on_served is not None:
+            on_served()
+
+    async def _fall_back(self) -> None:
+        """A call sent early that the sandbox didn't serve: wait for it to
+        start through the API, which raises if it didn't, so the call is
+        sent again as on a ready sandbox."""
+        until_started = self._until_started
+        if until_started is None:
+            return  # another call ended the early sending meanwhile
+        await until_started()
+        if self._until_started is until_started:
+            self.sandbox_ready()
 
     async def _choose_now(self) -> None:
         with contextlib.suppress(Exception):
@@ -657,7 +727,7 @@ class GRPCChannel(ExecutionChannel):
     # ------------------------------------------------------------ plumbing
 
     async def _metadata(self) -> tuple[tuple[str, str], ...]:
-        return (("authorization", f"Bearer {await self._tokens.get()}"),)
+        return (("authorization", f"Bearer {await self._tokens.get(early=self.early)}"),)
 
     async def _acquire(self) -> _Connection:
         """The gateway connection, choosing a gateway if there is none, held
@@ -665,10 +735,17 @@ class GRPCChannel(ExecutionChannel):
         async with self._connect_lock:
             if self._connection is None:
                 self._connection = await self._select()
-                if self._reconsidering is None:
-                    self._reconsidering = asyncio.ensure_future(self._reconsider(self._connection))
+                if not self.early:
+                    self._start_reconsidering()
             self._connection.users += 1
             return self._connection
+
+    def _start_reconsidering(self) -> None:
+        """The later comparison of the gateways, once, from the first
+        gateway chosen for a ready sandbox: a sandbox still starting has none
+        serving it to compare."""
+        if self._reconsidering is None and self._connection is not None:
+            self._reconsidering = asyncio.ensure_future(self._reconsider(self._connection))
 
     async def _release(self, connection: _Connection) -> None:
         connection.users -= 1
@@ -699,7 +776,9 @@ class GRPCChannel(ExecutionChannel):
     async def _list_gateways(self) -> _Gateways:
         # The API reports no gateway ready (GATEWAYS_UNAVAILABLE) as
         # unavailable, which is retried like any gateway outage.
-        response = await _api_request(self._client, self._info, "GET", "/sandbox-gateway/gateways")
+        response = await _api_request(
+            self._client, self._info, "GET", "/sandbox-gateway/gateways", check_stopped=not self.early
+        )
         addresses = tuple(
             str(item["address"])
             for item in response.get("gateways") or []
@@ -723,6 +802,7 @@ class GRPCChannel(ExecutionChannel):
         metadata: tuple[tuple[str, str], ...],
         *,
         quick_sec: float = 0.0,
+        early: bool = False,
     ) -> tuple[_Probe | None, list[BaseException]]:
         """The gateway chosen among ``connections`` (None if none serves the
         sandbox), and the refusals.
@@ -734,7 +814,11 @@ class GRPCChannel(ExecutionChannel):
         yet is probed again after ``_QUICK_PROBE_*``, and its answer kept if
         one of those probes goes unanswered; one that never answered is no
         nearer to answering, and isn't. A refusal stops the probing again:
-        it is the answer only if no gateway serves the sandbox."""
+        it is the answer only if no gateway serves the sandbox.
+
+        ``early``, for a sandbox still starting, which no gateway serves yet:
+        every gateway that answers within ``EARLY_PROBE_TIMEOUT_SEC`` counts
+        as serving it, so the nearest is chosen."""
         # Each gateway's latest answer, and when it arrived.
         answers: dict[_Connection, tuple[_Probe, float]] = {}
         refusals: list[BaseException] = []
@@ -742,7 +826,7 @@ class GRPCChannel(ExecutionChannel):
         delays: dict[_Connection, float] = {}
 
         def probe(connection: _Connection, delay: float = 0.0) -> None:
-            pending[asyncio.ensure_future(self._probe_after(delay, connection, metadata))] = connection
+            pending[asyncio.ensure_future(self._probe_after(delay, connection, metadata, early))] = connection
 
         for connection in connections:
             probe(connection)
@@ -788,11 +872,14 @@ class GRPCChannel(ExecutionChannel):
         return _choose([probe for probe, _ in answers.values()]), refusals
 
     async def _probe_after(
-        self, delay: float, connection: _Connection, metadata: tuple[tuple[str, str], ...]
+        self, delay: float, connection: _Connection, metadata: tuple[tuple[str, str], ...], early: bool
     ) -> _Probe | None:
         if delay > 0:
             await asyncio.sleep(delay)
-        return await self._probe(connection, metadata)
+        if not early:
+            return await self._probe(connection, metadata)
+        answer = await self._probe(connection, metadata, timeout=EARLY_PROBE_TIMEOUT_SEC)
+        return None if answer is None else replace(answer, serving=True)
 
     async def _select(self) -> _Connection:
         prepared = await self._take_prepared()
@@ -803,12 +890,15 @@ class GRPCChannel(ExecutionChannel):
             gateways = await self._list_gateways()
             connections = _open_all(gateways)
         chosen: _Probe | None = None
-        quick_sec = JUST_READY_SEC if self._just_ready() else 0.0
+        early = self.early
+        quick_sec = JUST_READY_SEC if self._just_ready() and not early else 0.0
         try:
             metadata = await self._metadata()
             # A gateway that refused, while another serves the sandbox, is
             # left out: a refusal is the answer only when no gateway serves it.
-            chosen, refusals = await self._probe_all(connections, metadata, quick_sec=quick_sec)
+            chosen, refusals = await self._probe_all(
+                connections, metadata, quick_sec=quick_sec, early=early
+            )
         finally:
             for connection in connections:
                 if chosen is None or connection is not chosen.connection:
@@ -885,12 +975,18 @@ class GRPCChannel(ExecutionChannel):
         connection.watcher = asyncio.ensure_future(watch())
 
     async def _probe(
-        self, connection: _Connection, metadata: tuple[tuple[str, str], ...]
+        self,
+        connection: _Connection,
+        metadata: tuple[tuple[str, str], ...],
+        *,
+        timeout: float = PROBE_TIMEOUT_SEC,
     ) -> _Probe | None:
         """One gateway's Probe for this sandbox, or None if it can't be reached
-        in time. A refusal every gateway would give (``_PROBE_REFUSALS``) is
-        raised as it came: the caller's retry renews a refused token, and
-        fails at once for a sandbox that is gone or has ended. The connection
+        in time: connected within ``PROBE_TIMEOUT_SEC``, and answering within
+        ``timeout`` of that. A refusal every gateway would give
+        (``_PROBE_REFUSALS``) is raised as it came: the caller's retry renews
+        a refused token, and fails at once for a sandbox that is gone or has
+        ended (unless calls are sent early: see ``_Retry``). The connection
         is left open: other calls may be using it, and the caller decides what
         becomes of it.
 
@@ -906,7 +1002,7 @@ class GRPCChannel(ExecutionChannel):
             reply = await connection.gateway.Probe(
                 pb.ProbeRequest(sandbox_id=self._sandbox_id),
                 metadata=metadata,
-                timeout=max(0.0, deadline - started),
+                timeout=min(timeout, max(0.0, deadline - started)),
             )
         except grpc.aio.AioRpcError as exc:
             if exc.code() in _PROBE_REFUSALS:
@@ -939,9 +1035,12 @@ class GRPCChannel(ExecutionChannel):
         while True:
             try:
                 async with self._using() as (connection, metadata):
-                    return await call(connection, metadata)
+                    reply = await call(connection, metadata)
             except (grpc.aio.AioRpcError, _GatewayUnavailable) as exc:
                 await retry.failed(exc)
+            else:
+                self._served()
+                return reply
 
     def _exec_id_request(self, message: Callable[..., T], exec_id: str, **fields: Any) -> T:
         return message(sandbox_id=self._sandbox_id, exec_id=exec_id, **fields)
@@ -1041,6 +1140,7 @@ class GRPCChannel(ExecutionChannel):
                     await retry.failed(exc)
                     offset = None
                     continue
+                self._served()
                 if reply.done:
                     return TransferResult(os.fsdecode(reply.path))
                 # The sandbox has less than all of it: the rest is sent again.
@@ -1121,6 +1221,7 @@ class GRPCChannel(ExecutionChannel):
                     )
                     try:
                         async for chunk in call:
+                            self._served()
                             if meter is not None and meter.progress.phase is TransferPhase.PREPARING:
                                 meter.transferring()
                             if chunk.HasField("size"):
@@ -1233,7 +1334,9 @@ class _Retry:
     until ``grace_sec`` (``RETRY_GRACE_SEC``) passes without progress,
     recovering the gateway each time; ``UNAUTHENTICATED`` renews the token
     once, and again after each progress. ``resumable`` codes are retried too
-    (an upload's OUT_OF_RANGE, a download's ABORTED)."""
+    (an upload's OUT_OF_RANGE, a download's ABORTED). While calls are sent
+    early (``GRPCChannel.send_early``), any other failure waits for the
+    sandbox to start first, and is then retried at once."""
 
     def __init__(
         self,
@@ -1256,11 +1359,12 @@ class _Retry:
 
     async def failed(self, exc: BaseException) -> None:
         """Return to retry, or raise what the caller should see."""
+        channel = self._channel
         if isinstance(exc, grpc.aio.AioRpcError):
             code = exc.code()
             if code is grpc.StatusCode.UNAUTHENTICATED and not self._renewed:
                 try:
-                    await self._channel._tokens.get(renew=True)
+                    await channel._tokens.get(renew=True, early=channel.early)
                 except _GatewayUnavailable as unavailable:
                     # No new token yet: retried as the outage it is, and the
                     # next refusal tries to renew again.
@@ -1268,10 +1372,15 @@ class _Retry:
                 else:
                     self._renewed = True
                     return
-            elif code not in _RETRYABLE and code not in self._resumable:
+            elif code not in _RETRYABLE and code not in self._resumable and not channel.early:
                 raise _error(exc, self._what) from exc
         elif not isinstance(exc, _GatewayUnavailable):
             raise exc
+        if channel.early:
+            # Sent before the sandbox was known ready, and not served: wait
+            # for it to start (raising why it didn't), then send it again.
+            await channel._fall_back()
+            return
         now = time.monotonic()
         if self._since is None:
             self._since = now
@@ -1580,6 +1689,7 @@ class _GRPCTunnel(TunnelHandle):
                 await call.write(_segment(reset=pb.TunnelReset(code=pb.TunnelReset.LOST)))
                 await call.done_writing()
             raise self._lost("the sandbox lost the tunnel")
+        self._channel._served()
         if self._opened:
             self._retry.progressed()
         else:
@@ -1983,10 +2093,12 @@ class _OutputStream:
             )
             self._messages = self._call.__aiter__()
         try:
-            return await self._messages.__anext__()
+            message = await self._messages.__anext__()
         except StopAsyncIteration:
             # Ended without its last chunk: reopen where it got to.
             raise _GatewayUnavailable(f"{self._name} stream ended early") from None
+        channel._served()
+        return message
 
     async def aclose(self) -> None:
         """Stop reading early, releasing the call and its connection."""

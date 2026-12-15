@@ -145,6 +145,76 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
         close.assert_awaited_once()
         self.assertIsNone(sandbox._channel)
 
+    @needs_grpc
+    async def test_a_call_on_a_sandbox_created_here_is_sent_while_it_starts(self) -> None:
+        # The gateway holds it until the sandbox can serve it: no wait first.
+        sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+        sandbox._created_here = True
+        with mock.patch.object(GRPCChannel, "prepare") as prepare, \
+                mock.patch.object(sandbox, "_wait_for_startup") as waited:
+            channel = await sandbox._get_channel()
+            self.assertIs(await sandbox._get_channel(), channel)
+        waited.assert_not_called()
+        prepare.assert_called_once()
+        self.assertIs(type(channel), GRPCChannel)
+        self.assertTrue(channel.early)
+
+    @needs_grpc
+    async def test_an_early_call_not_served_waits_for_the_start(self) -> None:
+        # Raising why the sandbox didn't start, and choosing again next time;
+        # or, once it is ready, sending the call again.
+        for status, failure in (
+            (SandboxStatus.FAILED, "no capacity"),
+            (SandboxStatus.READY, None),
+        ):
+            with self.subTest(status=status):
+                sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+                sandbox._created_here = True
+
+                async def startup(deadline: float | None) -> bool:
+                    sandbox._info = replace(READY_VM, status=status, failure=failure)
+                    return True
+
+                with mock.patch.object(GRPCChannel, "prepare"), \
+                        mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup) as waited:
+                    channel = await sandbox._get_channel()
+                    if failure:
+                        with self.assertRaisesRegex(SandboxFailedError, failure):
+                            await channel._until_started()
+                        self.assertIsNone(sandbox._channel_kind)
+                    else:
+                        await channel._until_started()
+                        self.assertIs(sandbox._channel_kind, GRPCChannel)
+                waited.assert_awaited_once()
+
+    @needs_grpc
+    async def test_an_early_call_times_out_with_the_start(self) -> None:
+        sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+        sandbox._created_here = True
+        with mock.patch.object(GRPCChannel, "prepare"), \
+                mock.patch.object(sandbox, "_wait_for_startup", return_value=False):
+            channel = await sandbox._get_channel()
+            with self.assertRaises(SandboxTimeoutError):
+                await channel._until_started()
+        self.assertIsNone(sandbox._channel_kind)
+
+    @needs_grpc
+    async def test_a_served_early_call_reads_the_sandbox_once_ready(self) -> None:
+        sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+        sandbox._created_here = True
+
+        async def startup(deadline: float | None) -> bool:
+            sandbox._info = READY_VM
+            return True
+
+        with mock.patch.object(GRPCChannel, "prepare"), \
+                mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
+            channel = await sandbox._get_channel()
+            channel._served()
+            await sandbox._catching_up
+        self.assertIs(sandbox.status, SandboxStatus.READY)
+        self.assertFalse(channel.early)
+
     async def test_a_sandbox_still_starting_times_out(self) -> None:
         # A queued sandbox has no scheduling timeout, so the wait has its own.
         sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False, queued=True)

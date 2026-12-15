@@ -292,6 +292,17 @@ class TokenTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(paths, ["/sandbox-gateway/token", "/sandbox-gateway/token"])
 
 
+    async def test_a_token_refused_for_an_early_call_leaves_the_why_to_its_wait(self) -> None:
+        # Not asked whether the sandbox stopped: the call waits for it to
+        # start instead, which says why it didn't.
+        assert direct is not None
+        not_ready = ConflictError("not ready", code="sandbox_not_ready", status=409)
+        tokens = self.source(not_ready)
+        with self.assertRaises(direct._GatewayUnavailable):
+            await tokens.get(early=True)
+        self.assertEqual(tokens._client._request.await_count, 1)
+
+
 @needs_grpc
 class ApiRequestTest(unittest.IsolatedAsyncioTestCase):
     """How a call's requests to the API (token, gateways) fail."""
@@ -410,6 +421,7 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         channel._metadata = mock.AsyncMock(return_value=())  # type: ignore[method-assign]
         channel._watch = mock.Mock()  # type: ignore[method-assign]
         channel.probed = []
+        channel.timeouts = []
 
         def open_(address: str, gateways: Any) -> Any:
             connection = mock.Mock(address=address)
@@ -417,8 +429,9 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
             connection.channel.get_state.return_value = grpc.ChannelConnectivity.READY
             return connection
 
-        async def probe(connection: Any, metadata: Any) -> Any:
+        async def probe(connection: Any, metadata: Any, timeout: float = 0.0) -> Any:
             channel.probed.append(connection.address)
+            channel.timeouts.append(timeout)
             round_ = rounds[0] if len(rounds) == 1 else rounds[len(channel.probed) > len(rounds[0])]
             answer = round_[int(connection.address[1])]
             if isinstance(answer, BaseException):
@@ -533,7 +546,7 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
 
         channel.open_ = opened
 
-        async def probe(connection: Any, metadata: Any) -> Any:
+        async def probe(connection: Any, metadata: Any, timeout: float = 0.0) -> Any:
             index = int(connection.address[1])
             script = scripts[index]
             step = script[min(answered[index], len(script) - 1)]
@@ -610,6 +623,25 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         await channel.close()
         self.assertTrue(channel._reconsidering.cancelled())
 
+    async def test_early_the_nearest_answering_gateway_is_chosen_though_not_serving(self) -> None:
+        # A starting sandbox is served by no gateway yet: the nearest is
+        # chosen by its round trip alone, probed with the short deadline.
+        assert direct is not None
+        channel = self.timed([(0.0, 0.01, False)], [(0.0, 0.05, True)])
+        channel._until_started = mock.AsyncMock()
+        chosen = await self.timed_select(channel)
+        self.assertEqual(chosen.address, "g0:443")
+        self.assertEqual(channel.probed.count("g0:443"), 1)
+
+    async def test_early_no_gateway_answering_in_time_is_unavailable(self) -> None:
+        assert direct is not None
+        channel = self.channel([None, None])
+        channel._until_started = mock.AsyncMock()
+        with mock.patch.object(direct, "_open", channel.open_):
+            with self.assertRaises(direct._GatewayUnavailable):
+                await channel._select()
+        self.assertEqual(channel.timeouts, [direct.EARLY_PROBE_TIMEOUT_SEC] * 2)
+
     async def reconsidered(self, current_sec: float, other_sec: float) -> tuple[Any, Any]:
         """The gateway in use, answering in ``current_sec``, with a call on
         it, after the later comparison with one answering in ``other_sec``."""
@@ -659,6 +691,79 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(direct._GatewayUnavailable) as caught:
             await self.listing(error)
         self.assertIs(caught.exception.__cause__, error)
+
+
+@needs_grpc
+class EarlyTest(unittest.IsolatedAsyncioTestCase):
+    """Calls sent while the sandbox starts (``send_early``)."""
+
+    def channel(self, *outcomes: Any) -> Any:
+        """An early channel whose calls end in ``outcomes``, in turn (an
+        exception is raised)."""
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        channel._tokens.prefetch = mock.AsyncMock()  # type: ignore[method-assign]
+        channel._prepare_gateways = mock.AsyncMock()  # type: ignore[method-assign]
+        channel.until_started = mock.AsyncMock()
+        channel.on_served = mock.Mock()
+        channel.send_early(channel.until_started, channel.on_served)
+        connection = mock.Mock(users=0, dropped=False, watcher=None)
+        connection.channel.close = mock.AsyncMock()
+        channel._select = mock.AsyncMock(return_value=connection)  # type: ignore[method-assign]
+        channel._metadata = mock.AsyncMock(return_value=())  # type: ignore[method-assign]
+        channel._reconsider = mock.AsyncMock()  # type: ignore[method-assign]
+        channel.call = mock.AsyncMock(side_effect=list(outcomes))
+        self.addAsyncCleanup(channel.close)
+        return channel
+
+    async def test_a_served_call_ends_early_sending(self) -> None:
+        channel = self.channel("done")
+        self.assertTrue(channel.early)
+        self.assertEqual(await channel._unary("a call", channel.call), "done")
+        self.assertFalse(channel.early)
+        channel.on_served.assert_called_once_with()
+        channel.until_started.assert_not_awaited()
+        # The later comparison of the gateways starts now that it is served.
+        self.assertIsNotNone(channel._reconsidering)
+
+    async def test_a_call_not_served_waits_for_the_start_then_is_sent_again(self) -> None:
+        # The gateway gave up holding it, a server that doesn't hold calls
+        # for a starting sandbox, or the sandbox refused it: each waits for
+        # the start through the API, then is sent again, once.
+        for code in (
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.StatusCode.FAILED_PRECONDITION,
+            grpc.StatusCode.NOT_FOUND,
+        ):
+            with self.subTest(code=code):
+                channel = self.channel(rpc_error(code), "done")
+                self.assertEqual(await channel._unary("a call", channel.call), "done")
+                channel.until_started.assert_awaited_once()
+                self.assertEqual(channel.call.await_count, 2)
+                self.assertFalse(channel.early)
+                channel.on_served.assert_not_called()
+
+    async def test_a_sandbox_that_did_not_start_fails_the_call_with_why(self) -> None:
+        channel = self.channel(rpc_error(grpc.StatusCode.FAILED_PRECONDITION))
+        failure = SandboxFailedError("sandbox sbx-1 is not ready (status: failed): no capacity")
+        channel.until_started.side_effect = failure
+        with self.assertRaises(SandboxFailedError) as caught:
+            await channel._unary("a call", channel.call)
+        self.assertIs(caught.exception, failure)
+
+    async def test_a_refused_token_is_renewed_without_waiting(self) -> None:
+        channel = self.channel(rpc_error(grpc.StatusCode.UNAUTHENTICATED), "done")
+        channel._tokens.get = mock.AsyncMock(return_value="t2")  # type: ignore[method-assign]
+        self.assertEqual(await channel._unary("a call", channel.call), "done")
+        channel._tokens.get.assert_awaited_once_with(renew=True, early=True)
+        channel.until_started.assert_not_awaited()
+
+    async def test_once_ready_a_call_is_retried_as_before(self) -> None:
+        channel = self.channel(rpc_error(grpc.StatusCode.FAILED_PRECONDITION))
+        channel.sandbox_ready()
+        with self.assertRaises(SandboxFailedError):
+            await channel._unary("a call", channel.call)
+        channel.until_started.assert_not_awaited()
 
 
 @needs_grpc
