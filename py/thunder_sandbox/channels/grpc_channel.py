@@ -656,6 +656,7 @@ class GRPCChannel(ExecutionChannel):
         while True:
             try:
                 async with self._using() as (connection, metadata):
+                    retry.connected()
                     return await call(connection, metadata)
             except (grpc.aio.AioRpcError, _GatewayUnavailable) as exc:
                 await retry.failed(exc)
@@ -745,6 +746,7 @@ class GRPCChannel(ExecutionChannel):
             while True:
                 try:
                     async with self._using() as (connection, metadata):
+                        retry.connected()
                         messages = (
                             # After a failure: the request alone reports where to resume.
                             _messages([pb.UploadMessage(request=opening)])
@@ -940,11 +942,11 @@ class _Retry:
     once, and again after each progress. ``resumable`` codes are retried too
     (an upload's OUT_OF_RANGE, a download's ABORTED).
 
-    A stream that stayed open ``_RETRY_ESTABLISHED_SEC`` after it got its
+    A call that stayed open ``_RETRY_ESTABLISHED_SEC`` after it got its
     connection (``connected``) and then broke, after which a gateway still
     serves the sandbox, starts the grace again: a stream waiting on a quiet
-    process, cut by one gateway restart and then by another, never lost the
-    sandbox."""
+    process, or a long upload, cut by one gateway restart and then by
+    another, never lost the sandbox."""
 
     def __init__(
         self,
