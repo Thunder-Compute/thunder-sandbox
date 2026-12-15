@@ -223,7 +223,7 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
             channel = await sandbox._get_channel()
             waiting = asyncio.ensure_future(channel._until_started())
             await asyncio.sleep(0)
-            await sandbox.terminate_async()
+            await Sandbox.terminate_async.__wrapped__(sandbox)  # on this test's loop
             with self.assertRaisesRegex(SandboxFailedError, "stopped while it started"):
                 await waiting
 
@@ -247,7 +247,7 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
             waiting = asyncio.ensure_future(channel._until_started())
             await asyncio.sleep(0)
             with self.assertRaises(ConnectionError):
-                await sandbox.terminate_async()
+                await Sandbox.terminate_async.__wrapped__(sandbox)  # on this test's loop
             # Its channel is kept for it.
             self.assertIs(sandbox._channel, channel)
             close.assert_not_called()
@@ -270,7 +270,7 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
             waiting = asyncio.ensure_future(channel._until_started())
             await asyncio.sleep(0)
             sandbox._info = replace(READY_VM, status=SandboxStatus.FINISHED)
-            await sandbox.terminate_async()
+            await Sandbox.terminate_async.__wrapped__(sandbox)  # on this test's loop
             with self.assertRaisesRegex(SandboxFailedError, "stopped while it started"):
                 await waiting
 
@@ -287,7 +287,8 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(GRPCChannel, "close"), \
                 mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
             channel = await sandbox._get_channel()
-            await sandbox.wait_until_ready_async(timeout_sec=60)
+            # On this test's loop, as the early channel and its tasks are.
+            await Sandbox.wait_until_ready_async.__wrapped__(sandbox, timeout_sec=60)
             self.assertTrue(channel.early)
             # Even once a later call has taken SSH, which it keeps.
             ssh = await sandbox._get_channel()
