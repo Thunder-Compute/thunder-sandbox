@@ -836,6 +836,7 @@ class GRPCChannel(ExecutionChannel):
                         ),
                         metadata=metadata,
                     )
+                    retry.connected()
                     try:
                         async for chunk in call:
                             if meter is not None and meter.progress.phase is TransferPhase.PREPARING:
@@ -939,10 +940,11 @@ class _Retry:
     once, and again after each progress. ``resumable`` codes are retried too
     (an upload's OUT_OF_RANGE, a download's ABORTED).
 
-    An attempt that stayed open ``_RETRY_ESTABLISHED_SEC`` before it broke,
-    after which a gateway still serves the sandbox, starts the grace again:
-    a stream waiting on a quiet process, cut by one gateway restart and then
-    by another, never lost the sandbox."""
+    A stream that stayed open ``_RETRY_ESTABLISHED_SEC`` after it got its
+    connection (``connected``) and then broke, after which a gateway still
+    serves the sandbox, starts the grace again: a stream waiting on a quiet
+    process, cut by one gateway restart and then by another, never lost the
+    sandbox."""
 
     def __init__(
         self,
@@ -962,7 +964,11 @@ class _Retry:
         self._since: float | None = None
         self._delay = _RETRY_INITIAL_DELAY_SEC
         self._renewed = False
-        self._attempt_started = time.monotonic()
+        self._connected_at: float | None = None
+
+    def connected(self) -> None:
+        """The attempt holds its gateway connection and has opened its call."""
+        self._connected_at = time.monotonic()
 
     async def failed(self, exc: BaseException) -> None:
         """Return to retry, or raise what the caller should see."""
@@ -977,14 +983,17 @@ class _Retry:
                     exc = unavailable
                 else:
                     self._renewed = True
-                    self._attempt_started = time.monotonic()
+                    self._connected_at = None
                     return
             elif code not in _RETRYABLE and code not in self._resumable:
                 raise _error(exc, self._what) from exc
         elif not isinstance(exc, _GatewayUnavailable):
             raise exc
         now = time.monotonic()
-        established = now - self._attempt_started >= _RETRY_ESTABLISHED_SEC
+        established = (
+            self._connected_at is not None and now - self._connected_at >= _RETRY_ESTABLISHED_SEC
+        )
+        self._connected_at = None
         serving = await self._channel._recover()
         if self._since is None or (established and serving):
             self._since = now
@@ -996,7 +1005,6 @@ class _Retry:
             ) from exc
         await asyncio.sleep(self._delay + random.uniform(0.0, self._delay * 0.2))
         self._delay = min(_RETRY_MAX_DELAY_SEC, self._delay * 2.0)
-        self._attempt_started = time.monotonic()
 
 
 # ============================================================ tunnels
@@ -1208,6 +1216,7 @@ class _GRPCTunnel(TunnelHandle):
                 try:
                     async with self._channel._using() as (connection, metadata):
                         call = connection.sandbox.Tunnel(metadata=metadata)
+                        self._retry.connected()
                         try:
                             await self._carry(call)
                         finally:
@@ -1696,6 +1705,7 @@ class _OutputStream:
                 metadata=await channel._metadata(),
             )
             self._messages = self._call.__aiter__()
+            self._retry.connected()
         try:
             return await self._messages.__anext__()
         except StopAsyncIteration:
