@@ -292,19 +292,27 @@ async def _api_request(
     ``_GatewayUnavailable``, so the call retries it within its grace period
     rather than failing at once: the API unreachable or unavailable, its rate
     limit, and the sandbox not ready. A sandbox that has stopped raises
-    ``SandboxFailedError`` instead, if ``check_stopped``; a call sent early
-    leaves that to its wait for the sandbox to start, which says why."""
+    ``SandboxFailedError`` instead, if ``check_stopped``. A call sent early
+    (``check_stopped`` false) raises any refusal as ``_GatewayUnavailable``:
+    it then waits for the sandbox to start, which says why it didn't, and is
+    sent again, meeting a refusal that remains."""
     try:
         return await client._request(method, path, body)
     except (ConnectionError, ServiceUnavailableError, RateLimitError) as exc:
         raise _GatewayUnavailable(f"Thunder is unavailable: {exc}") from exc
     except ConflictError as exc:
         if exc.code != SANDBOX_NOT_READY:
+            if not check_stopped:
+                raise _GatewayUnavailable(f"sandbox {info().id}: {exc}") from exc
             raise
         sandbox_id = info().id
         if check_stopped and await _stopped(client, sandbox_id):
             raise SandboxFailedError(f"sandbox {sandbox_id} is no longer running") from exc
         raise _GatewayUnavailable(f"sandbox {sandbox_id} is not ready: {exc}") from exc
+    except ThunderError as exc:
+        if not check_stopped:
+            raise _GatewayUnavailable(f"sandbox {info().id}: {exc}") from exc
+        raise
 
 
 async def _stopped(client: Client, sandbox_id: str) -> bool:

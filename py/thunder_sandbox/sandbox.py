@@ -576,9 +576,11 @@ class Sandbox:
     async def terminate_async(self, *, timeout_sec: float | None = 300) -> None:
         """Awaitable form of ``terminate``."""
         check_seconds(timeout_sec, "timeout_sec")
-        if self._catching_up is not None:
-            # Its read could land after the stop's, and report it ready.
-            self._catching_up.cancel()
+        for reading in (self._catching_up, self._startup):
+            # A read of the sandbox still out could land after the stop's,
+            # and report it live; calls waiting on the startup fail.
+            if reading is not None:
+                reading.cancel()
         try:
             deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
             if self.status.terminal:
@@ -1194,13 +1196,25 @@ class Sandbox:
             self._startup = asyncio.ensure_future(self._wait_started(deadline, timeout_sec))
             # Retrieved even if every call waiting on it was cancelled.
             self._startup.add_done_callback(lambda done: done.cancelled() or done.exception())
-        await asyncio.shield(self._startup)
+        startup = self._startup
+        try:
+            await asyncio.shield(startup)
+        except asyncio.CancelledError:
+            if not startup.cancelled():
+                raise  # this call was cancelled
+            raise SandboxFailedError(f"sandbox {self.id} was stopped while it started") from None
 
     async def _wait_started(self, deadline: float, timeout_sec: float) -> None:
         try:
             if not await self._wait_for_startup(deadline):
                 raise _startup_timeout(self.id, timeout_sec)
             self._raise_unless_ready()
+            if _channel_type(self._info) is not self._channel_kind:
+                # Ready, but reached over SSH (an API without gateways): the
+                # call can't go on here, and the next one takes that channel.
+                raise ConnectionError(
+                    f"sandbox {self.id} is not reached through the gateways; call again"
+                )
         except BaseException:
             # The next call chooses a channel again, from the sandbox's state.
             self._startup = None

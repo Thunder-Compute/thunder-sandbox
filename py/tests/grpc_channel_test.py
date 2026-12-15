@@ -20,6 +20,7 @@ from thunder_sandbox._common.exceptions import (
     ConflictError,
     ConnectionError,
     InvalidRequestError,
+    NotFoundError,
     RateLimitError,
     SandboxFailedError,
     ServiceUnavailableError,
@@ -301,6 +302,18 @@ class TokenTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(direct._GatewayUnavailable):
             await tokens.get(early=True)
         self.assertEqual(tokens._client._request.await_count, 1)
+
+    async def test_any_refusal_of_an_early_call_waits_for_the_start(self) -> None:
+        # An API without the gateway's endpoints, or another refusal: the
+        # call meets it again once the sandbox has started, if it remains.
+        assert direct is not None
+        for error in (
+            NotFoundError("no such endpoint", status=404),
+            AuthenticationError("bad token", status=401),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with self.assertRaises(direct._GatewayUnavailable):
+                    await self.source(error).get(early=True)
 
 
 @needs_grpc

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import time
 import unittest
@@ -11,7 +12,7 @@ from unittest import mock
 
 from thunder_sandbox import Sandbox
 from thunder_sandbox.sandbox import CHANNEL_STARTUP_TIMEOUT_SECONDS
-from thunder_sandbox._common.exceptions import SandboxFailedError, SandboxTimeoutError
+from thunder_sandbox._common.exceptions import ConnectionError, SandboxFailedError, SandboxTimeoutError
 from thunder_sandbox._common.types import (
     InternetAccess,
     NetworkPolicy,
@@ -186,6 +187,45 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
                         await channel._until_started()
                         self.assertIs(sandbox._channel_kind, GRPCChannel)
                 waited.assert_awaited_once()
+
+    @needs_grpc
+    async def test_an_early_call_on_a_sandbox_reached_over_ssh_leaves_the_next_call_to_it(self) -> None:
+        sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+        sandbox._created_here = True
+
+        async def startup(deadline: float | None) -> bool:
+            sandbox._info = replace(READY_VM, _gateway_enabled=False)
+            return True
+
+        with mock.patch.object(GRPCChannel, "prepare"), \
+                mock.patch.object(GRPCChannel, "close"), \
+                mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
+            channel = await sandbox._get_channel()
+            with self.assertRaises(ConnectionError):
+                await channel._until_started()
+            self.assertIs(type(await sandbox._get_channel()), SSHDockerChannel)
+
+    @needs_grpc
+    async def test_terminate_fails_calls_waiting_for_the_start(self) -> None:
+        # Their read of the sandbox is stopped too, so it can't land after
+        # the stop's and report the sandbox live.
+        sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+        sandbox._created_here = True
+
+        async def startup(deadline: float | None) -> bool:
+            await asyncio.Event().wait()
+            return True
+
+        with mock.patch.object(GRPCChannel, "prepare"), \
+                mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup), \
+                mock.patch("thunder_sandbox.sandbox._stop_sandbox", mock.AsyncMock()), \
+                mock.patch.object(sandbox, "refresh_async", mock.AsyncMock()):
+            channel = await sandbox._get_channel()
+            waiting = asyncio.ensure_future(channel._until_started())
+            await asyncio.sleep(0)
+            await sandbox.terminate_async()
+            with self.assertRaisesRegex(SandboxFailedError, "stopped while it started"):
+                await waiting
 
     @needs_grpc
     async def test_an_early_call_times_out_with_the_start(self) -> None:
