@@ -370,6 +370,53 @@ class RetryTest(unittest.IsolatedAsyncioTestCase):
             await retry.failed(refused)
 
 
+    async def test_a_stream_cut_twice_by_gateway_restarts_is_retried(self) -> None:
+        # A quiet stream is cut by one gateway restart, reopened through
+        # another, and cut again a minute later: the reopened call reached the
+        # sandbox and a gateway still serves it, so this is no outage.
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        channel._recover = mock.AsyncMock(return_value=True)  # type: ignore[method-assign]
+        cut = rpc_error(grpc.StatusCode.UNAVAILABLE)
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()), \
+                mock.patch.object(direct.time, "monotonic", return_value=1000.0) as clock:
+            retry = direct._Retry(channel, "stdout")
+            await retry.failed(cut)
+            clock.return_value = 1001.0
+            retry.connected()
+            clock.return_value = 1066.0
+            await retry.failed(cut)
+
+    async def test_a_stream_that_never_connected_ends_after_the_grace(self) -> None:
+        # Waiting for a connection is no proof the sandbox can be reached.
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        channel._recover = mock.AsyncMock(return_value=True)  # type: ignore[method-assign]
+        cut = rpc_error(grpc.StatusCode.UNAVAILABLE)
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()), \
+                mock.patch.object(direct.time, "monotonic", return_value=1000.0) as clock:
+            retry = direct._Retry(channel, "stdout")
+            await retry.failed(cut)
+            clock.return_value = 1066.0
+            with self.assertRaisesRegex(ConnectionError, "unreachable for 30 seconds"):
+                await retry.failed(cut)
+
+    async def test_failures_while_no_gateway_serves_end_after_the_grace(self) -> None:
+        assert direct is not None
+        channel = direct.GRPCChannel(mock.Mock(), lambda: mock.Mock(id="sbx-1"))
+        channel._recover = mock.AsyncMock(return_value=False)  # type: ignore[method-assign]
+        cut = rpc_error(grpc.StatusCode.UNAVAILABLE)
+        with mock.patch.object(direct.asyncio, "sleep", mock.AsyncMock()), \
+                mock.patch.object(direct.time, "monotonic", return_value=1000.0) as clock:
+            retry = direct._Retry(channel, "stdout")
+            await retry.failed(cut)
+            clock.return_value = 1001.0
+            retry.connected()
+            clock.return_value = 1066.0
+            with self.assertRaisesRegex(ConnectionError, "unreachable for 30 seconds"):
+                await retry.failed(cut)
+
+
 def rpc_error(code: Any) -> Any:
     assert direct is not None
     return grpc.aio.AioRpcError(code, grpc.aio.Metadata(), grpc.aio.Metadata(), details="no")
@@ -523,6 +570,7 @@ def transfer_channel(connection: Any) -> Any:
         yield connection, ()
 
     channel._using = using  # type: ignore[method-assign]
+    channel._recover = mock.AsyncMock(return_value=True)  # type: ignore[method-assign]
     return channel
 
 
