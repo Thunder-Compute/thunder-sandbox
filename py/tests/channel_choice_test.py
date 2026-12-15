@@ -228,6 +228,49 @@ class ChannelChoiceTest(unittest.IsolatedAsyncioTestCase):
                 await waiting
 
     @needs_grpc
+    async def test_a_stop_that_fails_leaves_calls_waiting_for_the_start(self) -> None:
+        sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+        sandbox._created_here = True
+        started = asyncio.Event()
+
+        async def startup(deadline: float | None) -> bool:
+            await started.wait()
+            sandbox._info = READY_VM
+            return True
+
+        refused = ConnectionError("down")
+        with mock.patch.object(GRPCChannel, "prepare"), \
+                mock.patch.object(GRPCChannel, "close"), \
+                mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup), \
+                mock.patch("thunder_sandbox.sandbox._stop_sandbox", mock.AsyncMock(side_effect=refused)):
+            channel = await sandbox._get_channel()
+            waiting = asyncio.ensure_future(channel._until_started())
+            await asyncio.sleep(0)
+            with self.assertRaises(ConnectionError):
+                await sandbox.terminate_async()
+            started.set()
+            await waiting
+
+    @needs_grpc
+    async def test_waiting_until_ready_for_a_sandbox_reached_over_ssh_hands_it_over(self) -> None:
+        sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
+        sandbox._created_here = True
+
+        async def startup(deadline: float | None) -> bool:
+            sandbox._info = replace(READY_VM, _gateway_enabled=False)
+            return True
+
+        with mock.patch.object(GRPCChannel, "prepare"), \
+                mock.patch.object(GRPCChannel, "close"), \
+                mock.patch.object(sandbox, "_wait_for_startup", side_effect=startup):
+            channel = await sandbox._get_channel()
+            await sandbox.wait_until_ready_async(timeout_sec=60)
+            self.assertTrue(channel.early)
+            with self.assertRaises(ConnectionError):
+                await channel._until_started()
+            self.assertIs(type(await sandbox._get_channel()), SSHDockerChannel)
+
+    @needs_grpc
     async def test_an_early_call_times_out_with_the_start(self) -> None:
         sandbox = self.sandbox(status=SandboxStatus.CREATED, _gateway_enabled=False)
         sandbox._created_here = True

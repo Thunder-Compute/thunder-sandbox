@@ -576,11 +576,6 @@ class Sandbox:
     async def terminate_async(self, *, timeout_sec: float | None = 300) -> None:
         """Awaitable form of ``terminate``."""
         check_seconds(timeout_sec, "timeout_sec")
-        for reading in (self._catching_up, self._startup):
-            # A read of the sandbox still out could land after the stop's,
-            # and report it live; calls waiting on the startup fail.
-            if reading is not None:
-                reading.cancel()
         try:
             deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
             if self.status.terminal:
@@ -602,6 +597,12 @@ class Sandbox:
                 if self.status.terminal:
                     return
                 await _stop_sandbox(self._client, self.id, deadline=deadline)
+            for reading in (self._catching_up, self._startup):
+                # Stopped: a read of the sandbox still out could land after
+                # the stop's and report it live. Calls waiting on the startup
+                # fail as stopped.
+                if reading is not None:
+                    reading.cancel()
             await self.refresh_async()
         finally:
             # The channel is this sandbox's own; the client may be shared.
@@ -1226,10 +1227,17 @@ class Sandbox:
             await self._wait_for_startup(deadline)
 
     def _early_channel_started(self) -> None:
-        """The sandbox was seen ready: a channel sending calls early stops."""
+        """The sandbox was seen ready: a channel sending calls early stops,
+        if the sandbox uses it. One reached over SSH instead (an API without
+        gateways) has the next call choose its channel again, and an early
+        call waiting for the start fail (see ``_wait_started``)."""
         channel = self._channel
-        if channel is not None and channel.name == "grpc" and cast("GRPCChannel", channel).early:
+        if channel is None or channel.name != "grpc" or not cast("GRPCChannel", channel).early:
+            return
+        if _channel_type(self._info) is type(channel):
             cast("GRPCChannel", channel).sandbox_ready()
+        else:
+            self._channel_kind = None
 
     def _raise_unless_ready(self) -> None:
         """``SandboxFailedError``, with the sandbox's failure, unless the
