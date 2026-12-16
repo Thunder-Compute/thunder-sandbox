@@ -136,7 +136,7 @@ class WiringTest(unittest.TestCase):
         channel = mock.Mock(
             **{
                 name: mock.AsyncMock(side_effect=Reached)
-                for name in ("exec", "attach", "upload", "download")
+                for name in ("exec", "attach", "upload", "download", "metrics")
             },
             # A transfer is checked before it starts, which reaches the channel.
             check_upload=mock.Mock(side_effect=Reached),
@@ -161,6 +161,7 @@ class WiringTest(unittest.TestCase):
             ("Sandbox.wait", sandbox.wait, sandbox.wait_async),
             ("Sandbox.terminate", sandbox.terminate, sandbox.terminate_async),
             ("Sandbox.get_price_per_second", sandbox.get_price_per_second, sandbox.get_price_per_second_async),
+            ("Sandbox.get_metrics", sandbox.get_metrics, sandbox.get_metrics_async),
             ("Sandbox.exec", lambda: sandbox.exec("true"), lambda: sandbox.exec_async("true")),
             ("Sandbox.get_process", lambda: sandbox.get_process("a" * 32), lambda: sandbox.get_process_async("a" * 32)),
             ("Sandbox.get_command", sandbox.get_command, sandbox.get_command_async),

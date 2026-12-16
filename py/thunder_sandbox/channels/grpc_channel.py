@@ -2306,7 +2306,10 @@ def _metrics_from_pb(reply: pb.MetricsResponse) -> SandboxMetrics:
             network.rx_bytes, network.tx_bytes, network.rx_packets, network.tx_packets
         ) if reply.HasField("network") else None,
         gpus=tuple(
-            GpuMetrics(gpu.index, gpu.utilization_percent, gpu.memory_used_bytes, gpu.memory_total_bytes)
+            GpuMetrics(
+                gpu.index, gpu.utilization_percent, gpu.memory_used_bytes,
+                gpu.memory_total_bytes, gpu.memory_utilization_percent,
+            )
             for gpu in reply.gpus
         ),
     )

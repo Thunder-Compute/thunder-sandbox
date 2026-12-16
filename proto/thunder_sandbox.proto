@@ -466,7 +466,7 @@ message MetricsResponse {
   MemoryMetrics memory = 4;
   DiskMetrics disk = 5;
   NetworkMetrics network = 6;
-  // One per GPU, in index order. Not reported yet: always empty.
+  // One per GPU, in index order; empty without GPUs or available readings.
   repeated GpuMetrics gpus = 7;
 }
 
@@ -523,7 +523,8 @@ message GpuMetrics {
   uint64 memory_used_bytes = 3;
   uint64 memory_total_bytes = 4;
   // Percent of the driver's last sample period in which device memory was
-  // being read or written, 0 to 100. Gauge.
+  // being read or written, 0 to 100: time active, not a percentage of
+  // capacity or bandwidth. Gauge.
   double memory_utilization_percent = 5;
 }
 
