@@ -333,8 +333,7 @@ class TransferProgress:
 
 # ============================================================ metrics
 #
-# A sandbox's resource use as its own kernel reports it, from the gRPC
-# Metrics call. Not public yet: nothing in the SDK calls it or exports these.
+# A sandbox's resource use, from Sandbox.get_metrics.
 # Counters are cumulative since the sandbox booted and start over when
 # ``boot_id`` changes; a rate is the change in a counter divided by the change
 # in ``sampled_at_sec`` between two samples with the same ``boot_id``. Gauges
@@ -343,6 +342,8 @@ class TransferProgress:
 
 @dataclass(frozen=True)
 class CpuMetrics:
+    """Cumulative CPU time and the number of available cores."""
+
     # CPU time used since boot, summed over cores (user, nice, system, irq
     # and softirq). Counter.
     usage_sec: float
@@ -352,6 +353,8 @@ class CpuMetrics:
 
 @dataclass(frozen=True)
 class MemoryMetrics:
+    """Memory use in bytes, and the cumulative number of OOM kills."""
+
     # In use and not reclaimable. Gauge.
     used_bytes: int
     # Page cache the kernel can reclaim. Gauge.
@@ -365,6 +368,8 @@ class MemoryMetrics:
 
 @dataclass(frozen=True)
 class DiskMetrics:
+    """Writable storage use and cumulative disk I/O in bytes."""
+
     # The sandbox's writable storage. Gauges.
     used_bytes: int
     limit_bytes: int
@@ -378,6 +383,8 @@ class DiskMetrics:
 
 @dataclass(frozen=True)
 class NetworkMetrics:
+    """Cumulative network traffic in bytes and packets."""
+
     # The sandbox's network traffic since boot, not counting loopback or
     # traffic between its own containers. Counters.
     rx_bytes: int
@@ -388,18 +395,25 @@ class NetworkMetrics:
 
 @dataclass(frozen=True)
 class GpuMetrics:
-    """Reserved: GPUs are not reported yet."""
+    """One GPU's latest reading. A value the driver can't report is zero."""
 
     index: int
+    # Percent of the driver's sample period with a kernel running, 0 to 100.
     utilization_percent: float
     memory_used_bytes: int
     memory_total_bytes: int
+    # Percent of the sample period with device memory being read or written,
+    # 0 to 100: time active, not a percentage of capacity or bandwidth.
+    memory_utilization_percent: float
 
 
 @dataclass(frozen=True)
 class SandboxMetrics:
-    """One sample of a sandbox's resource use. A section is None when the
-    sandbox couldn't report it."""
+    """An immutable snapshot from ``Sandbox.get_metrics``.
+
+    A section is None when unavailable. GPU readings may be older than the
+    other sections. Counters start over when ``boot_id`` changes.
+    """
 
     # Changes when the sandbox boots again; the counters then start over.
     boot_id: str
@@ -410,5 +424,5 @@ class SandboxMetrics:
     memory: MemoryMetrics | None
     disk: DiskMetrics | None
     network: NetworkMetrics | None
-    # One per GPU, in index order. Not reported yet: always empty.
+    # One per GPU, in index order. Empty without GPUs or available readings.
     gpus: tuple[GpuMetrics, ...] = ()

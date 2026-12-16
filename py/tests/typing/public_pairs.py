@@ -13,6 +13,15 @@ from thunder_sandbox._common.types import Workspace
 def blocking(client: thunder.Client) -> None:
     sandbox = thunder.Sandbox.create(cpu=8, memory_gib=64, client=client)
     assert_type(sandbox, thunder.Sandbox)
+    metrics = sandbox.get_metrics()
+    assert_type(metrics, thunder.SandboxMetrics)
+    assert_type(metrics.cpu, thunder.CpuMetrics | None)
+    assert_type(metrics.memory, thunder.MemoryMetrics | None)
+    assert_type(metrics.disk, thunder.DiskMetrics | None)
+    assert_type(metrics.network, thunder.NetworkMetrics | None)
+    assert_type(metrics.gpus, tuple[thunder.GpuMetrics, ...])
+    for gpu in metrics.gpus:
+        assert_type(gpu.memory_utilization_percent, float)
     assert_type(sandbox.exec("ls"), thunder.Process[str])
     assert_type(sandbox.exec("ls", text=False), thunder.Process[bytes])
     flag = bool(len("x"))
@@ -63,6 +72,7 @@ def blocking(client: thunder.Client) -> None:
 async def awaitable(client: thunder.Client) -> None:
     sandbox = await thunder.Sandbox.create_async(client=client)
     assert_type(sandbox, thunder.Sandbox)
+    assert_type(await sandbox.get_metrics_async(), thunder.SandboxMetrics)
     assert_type(await sandbox.exec_async("ls"), thunder.Process[str])
     assert_type(await sandbox.exec_async("ls", text=False), thunder.Process[bytes])
     process = await sandbox.get_process_async("a" * 32, text=False)

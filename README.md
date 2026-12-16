@@ -259,6 +259,32 @@ exit_code = process.wait()
   client. Its output is removed once the process has ended and the output has
   been read to the end; `retain=True` keeps it until `process.cleanup()`.
 
+## Metrics
+
+`sandbox.get_metrics()` returns an immutable `SandboxMetrics` snapshot. Use `await sandbox.get_metrics_async()` in async code. Each call reads a new snapshot and leaves earlier ones unchanged.
+
+```python
+metrics = sandbox.get_metrics()
+if metrics.memory is not None:
+    print(f"Memory used: {metrics.memory.used_bytes / 1024**3:.2f} GiB")
+for gpu in metrics.gpus:
+    print(f"GPU {gpu.index}: {gpu.utilization_percent}% busy")
+```
+
+| Section | Fields |
+| --- | --- |
+| `cpu` | `usage_sec`, `limit_cores` |
+| `memory` | `used_bytes`, `cache_bytes`, `limit_bytes`, `oom_kills` |
+| `disk` | `used_bytes`, `limit_bytes`, `read_bytes`, `write_bytes`, `inodes_used`, `inodes_limit` |
+| `network` | `rx_bytes`, `tx_bytes`, `rx_packets`, `tx_packets` |
+| Each entry in `gpus` | `index`, `utilization_percent`, `memory_used_bytes`, `memory_total_bytes`, `memory_utilization_percent` |
+
+An unavailable section is `None`. `gpus` is a tuple in GPU index order, empty when there are no GPUs or no readings available. GPU readings may be older than the other sections. GPU memory utilization is the percentage of the driver's sample period spent reading or writing device memory, not the percentage of memory capacity used.
+
+CPU `usage_sec`, memory `oom_kills`, disk `read_bytes`/`write_bytes`, and all network fields are cumulative counters since boot. Calculate rates from two samples with the same `boot_id`, dividing the counter's change by the change in `sampled_at_sec` (seconds since boot, not a wall-clock timestamp). For CPU, this gives average cores consumed; divide by `limit_cores` and multiply by 100 for the percentage of CPU capacity used. Discard the interval if the boot IDs differ or the elapsed time is not positive.
+
+The call waits for startup as `exec` does. Sandboxes reached over SSH, or servers without metrics support, raise `UnsupportedFeatureError`.
+
 ## Files
 
 `sandbox.filesystem` copies files and directories in and out, as `docker cp`

@@ -49,6 +49,7 @@ from ._common.types import (
     Resources,
     RestartPolicy,
     SandboxInfo,
+    SandboxMetrics,
     SandboxStatus,
     _SSHEndpoint,
     _SSHJump,
@@ -654,6 +655,30 @@ class Sandbox:
         (one of ``Client.get_regions``' ``broad``), else by the narrow-region
         multiplier. A sandbox with no region has no region multiplier."""
         return bridge().run(self.get_price_per_second_async())
+
+    # ------------------------------------------------------------ metrics
+
+    @on_bridge
+    async def get_metrics_async(self) -> SandboxMetrics:
+        """Awaitable form of ``get_metrics``."""
+        channel = await self._get_channel()
+        return await channel.metrics()
+
+    def get_metrics(self) -> SandboxMetrics:
+        """Read one immutable snapshot of the sandbox's resource use.
+
+        An unavailable section is None, and ``gpus`` is empty when no GPU
+        readings are available. GPU readings may be older than the other
+        sections.
+
+        Counters are cumulative since boot. Calculate rates from two samples
+        with the same ``boot_id``, dividing the counter's change by the change
+        in ``sampled_at_sec``. That clock is seconds since boot, not wall time.
+
+        Waits for startup as ``exec`` does. Sandboxes reached over SSH, and
+        servers without metrics support, raise ``UnsupportedFeatureError``.
+        """
+        return bridge().run(self.get_metrics_async())
 
     # ------------------------------------------------------------ state
 
