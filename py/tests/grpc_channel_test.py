@@ -970,6 +970,10 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(SandboxFailedError, "sbx-1 was stopped"):
             await channel._unary("a call", channel.call)
         channel._select.assert_awaited_once()
+        # So does a retry's recovery waiting while it closed.
+        with self.assertRaisesRegex(SandboxFailedError, "sbx-1 was stopped"):
+            await channel._recover()
+        channel._select.assert_awaited_once()
 
     async def test_a_call_its_caller_cancels_is_cancelled(self) -> None:
         channel = await self.channel()

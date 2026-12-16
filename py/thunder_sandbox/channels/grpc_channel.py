@@ -1122,8 +1122,10 @@ class GRPCChannel(ExecutionChannel):
         if that probe fails too; with none in use, choose one. Return whether
         a gateway serving the sandbox is in use afterwards. Calls still using
         a dropped gateway are left to finish, or to fail and retry, on their
-        own."""
+        own. Raises, as the call's failure, once the channel is closed."""
         async with self._connect_lock:
+            if self._closed:
+                raise self._closed_error()
             connection = self._connection
             if connection is not None:
                 try:
