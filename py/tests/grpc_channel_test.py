@@ -25,7 +25,7 @@ from thunder_sandbox._common.exceptions import (
     SandboxFailedError,
     ServiceUnavailableError,
 )
-from thunder_sandbox._common.types import TransferPhase, TransferProgress
+from thunder_sandbox._common.types import SandboxStatus, TransferPhase, TransferProgress
 from thunder_sandbox.channels.spec import (
     ExecRequest,
     ExecState,
@@ -923,6 +923,65 @@ class EarlyTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SandboxFailedError):
             await channel._unary("a call", channel.call)
         channel.until_started.assert_not_awaited()
+
+
+@needs_grpc
+class CloseTest(unittest.IsolatedAsyncioTestCase):
+    """A call still out when the channel is closed, as when the sandbox is
+    stopped while a call waits on it."""
+
+    async def channel(self) -> Any:
+        """A channel whose call is a real RPC to a server that never answers it."""
+        assert direct is not None
+        server = grpc.aio.server()
+
+        async def never(request: bytes, context: Any) -> bytes:
+            await asyncio.Event().wait()
+            return b""
+
+        server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(
+            "test.Test", {"Never": grpc.unary_unary_rpc_method_handler(never)},
+        ),))
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        self.addAsyncCleanup(server.stop, None)
+        channel = direct.GRPCChannel(
+            mock.Mock(), lambda: mock.Mock(id="sbx-1", status=SandboxStatus.FINISHED)
+        )
+        connection = mock.Mock(users=0, dropped=False, watcher=None)
+        connection.channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        channel._select = mock.AsyncMock(return_value=connection)  # type: ignore[method-assign]
+        channel._metadata = mock.AsyncMock(return_value=())  # type: ignore[method-assign]
+        channel._reconsider = mock.AsyncMock()  # type: ignore[method-assign]
+        channel.call = lambda c, md: c.channel.unary_unary("/test.Test/Never")(b"", metadata=md)
+        self.addAsyncCleanup(channel.close)
+        return channel
+
+    async def test_a_call_out_when_the_channel_closes_fails_as_stopped(self) -> None:
+        # Closing the connection cancels the RPC: the caller gets why, not
+        # a CancelledError that makes its own task look cancelled.
+        channel = await self.channel()
+        call = asyncio.ensure_future(channel._unary("a call", channel.call))
+        await asyncio.sleep(0.2)
+        await channel.close()
+        with self.assertRaisesRegex(SandboxFailedError, "sbx-1 was stopped"):
+            await call
+        # One made after it fails the same way, without connecting again.
+        with self.assertRaisesRegex(SandboxFailedError, "sbx-1 was stopped"):
+            await channel._unary("a call", channel.call)
+        channel._select.assert_awaited_once()
+        # So does a retry's recovery waiting while it closed.
+        with self.assertRaisesRegex(SandboxFailedError, "sbx-1 was stopped"):
+            await channel._recover()
+        channel._select.assert_awaited_once()
+
+    async def test_a_call_its_caller_cancels_is_cancelled(self) -> None:
+        channel = await self.channel()
+        call = asyncio.ensure_future(channel._unary("a call", channel.call))
+        await asyncio.sleep(0.2)
+        call.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await call
 
 
 @needs_grpc

@@ -695,6 +695,8 @@ class GRPCChannel(ExecutionChannel):
         # served one.
         self._until_started: Callable[[], Awaitable[None]] | None = None
         self._on_served: Callable[[], None] | None = None
+        # close() was called: calls still out fail (see _raise_if_closed).
+        self._closed = False
 
     @property
     def early(self) -> bool:
@@ -803,6 +805,9 @@ class GRPCChannel(ExecutionChannel):
         """The gateway connection, choosing a gateway if there is none, held
         until ``_release``."""
         async with self._connect_lock:
+            if self._closed:
+                # A call retried after close() doesn't connect again.
+                raise self._closed_error()
             if self._connection is None:
                 self._connection = await self._select()
                 if not self.early:
@@ -840,8 +845,31 @@ class GRPCChannel(ExecutionChannel):
         connection = await self._acquire()
         try:
             yield connection, await self._metadata()
+        except asyncio.CancelledError:
+            self._raise_if_closed()
+            raise
         finally:
             await self._release(connection)
+
+    def _raise_if_closed(self) -> None:
+        """For a call that just raised CancelledError: if the channel was
+        closed (the sandbox was stopped), it failed, and the caller gets why.
+        Closing a connection cancels its calls, and the caller's own task
+        must not look cancelled. A caller that cancelled the call itself
+        still gets CancelledError (on Python 3.10, only when the channel is
+        still open)."""
+        if not self._closed:
+            return
+        cancelling = getattr(asyncio.current_task(), "cancelling", None)  # Python 3.11+
+        if cancelling is not None and cancelling():
+            return
+        raise self._closed_error() from None
+
+    def _closed_error(self) -> SandboxFailedError:
+        info = self._info()
+        if info.status.terminal:
+            return SandboxFailedError(f"sandbox {info.id} was stopped (status: {info.status.value})")
+        return SandboxFailedError(f"sandbox {info.id}: its connection was closed")
 
     async def _list_gateways(self) -> _Gateways:
         # The API reports no gateway ready (GATEWAYS_UNAVAILABLE) as
@@ -1094,8 +1122,10 @@ class GRPCChannel(ExecutionChannel):
         if that probe fails too; with none in use, choose one. Return whether
         a gateway serving the sandbox is in use afterwards. Calls still using
         a dropped gateway are left to finish, or to fail and retry, on their
-        own."""
+        own. Raises, as the call's failure, once the channel is closed."""
         async with self._connect_lock:
+            if self._closed:
+                raise self._closed_error()
             connection = self._connection
             if connection is not None:
                 try:
@@ -1412,6 +1442,8 @@ class GRPCChannel(ExecutionChannel):
                 await connection.channel.close(grace=None)
         await asyncio.gather(*(tunnel.close() for tunnel in list(self._tunnels)))
         async with self._connect_lock:
+            # After the tunnels, which may still send their resets.
+            self._closed = True
             connections = [*self._retired, *([self._connection] if self._connection else [])]
             self._connection = None
             self._retired.clear()
@@ -2190,6 +2222,10 @@ class _OutputStream:
                 except (grpc.aio.AioRpcError, _GatewayUnavailable) as exc:
                     await self._close_call()
                     await self._retry.failed(exc)
+        except asyncio.CancelledError:
+            await self._close_call()
+            self._handle._channel._raise_if_closed()
+            raise
         except BaseException:
             await self._close_call()
             raise
