@@ -239,9 +239,11 @@ class Sandbox:
                     if not isinstance(upload, dict) or context is None:
                         raise ConnectionError("Thunder returned an invalid build context upload")
                     await resolved_client._upload_build_context(context, upload)
-            # Read back: the start's answer has the ID and name, not the status
-            # (building or created), the resources or the rest of ``info``.
-            sandbox = await Sandbox.from_id_async(sandbox_id, client=resolved_client)
+            sandbox = _started_sandbox(resolved_client, sandbox_id, response)
+            if sandbox is None:
+                # An API that answers the start with only the ID and name:
+                # read the rest of ``info`` (the status, the resources) back.
+                sandbox = await Sandbox.from_id_async(sandbox_id, client=resolved_client)
             # An API from before workspaces ignores the selector and starts the
             # sandbox in main. Stop it (below) rather than leave it where the
             # caller did not ask for it.
@@ -1865,6 +1867,22 @@ def _network_policy_request(
         list(outbound_cidr_allowlist or ()),
         list(outbound_domain_allowlist or ()),
     )
+
+
+def _started_sandbox(client: Client, sandbox_id: str, response: dict[str, Any]) -> Sandbox | None:
+    """The sandbox as the start's answer describes it, where the API answers
+    with the sandbox as a read would return it; None where it doesn't, and
+    the sandbox is read back instead."""
+    described = response.get("sandbox")
+    if not isinstance(described, dict) or described.get("id") != sandbox_id:
+        return None
+    try:
+        info = _info_from_response(described)
+    except (ThunderError, ValueError, TypeError, KeyError):
+        # One this SDK can't read (a status it doesn't know, say) is read
+        # back instead, so the read raises what it would have.
+        return None
+    return Sandbox(client, info)
 
 
 async def _start_sandbox(client: Client, request: dict[str, object]) -> dict[str, Any]:

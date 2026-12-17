@@ -100,6 +100,24 @@ class CreateTest(_ApiTest):
         # Its first call is sent while it starts.
         self.assertTrue(sandbox._created_here)
 
+    async def test_the_sandbox_in_the_starts_answer_is_not_read_back(self) -> None:
+        self.starts = [{"id": "sbx-1", "sandbox": dict(self.sandbox, name="from-start")}]
+        sandbox = await thunder.Sandbox.create_async(client=self.client)
+        self.assertEqual(sandbox.name, "from-start")
+        self.assertEqual(sandbox.info.resources.cpu, 4)
+        self.assertNotIn(("GET", "/sandboxes/sbx-1"), [r[:2] for r in self.requests])
+
+    async def test_a_start_answer_without_a_readable_sandbox_is_read_back(self) -> None:
+        # An older API answers without it; another sandbox's, or one this
+        # SDK can't read, is read back too.
+        for described in (None, dict(SANDBOX, id="sbx-2"), dict(SANDBOX, spec={"cpu_count": "four"})):
+            with self.subTest(described=described):
+                self.requests.clear()
+                self.starts = [{"id": "sbx-1", **({"sandbox": described} if described else {})}]
+                sandbox = await thunder.Sandbox.create_async(client=self.client)
+                self.assertEqual(sandbox.name, "one")
+                self.assertIn(("GET", "/sandboxes/sbx-1"), [r[:2] for r in self.requests])
+
     async def test_a_cohort_is_sent_without_timing_sensitive_and_reads_back_its_hardware_group(self) -> None:
         self.starts = [{"id": "sbx-1", "build": {"image_id": "img-1", "state": "BUILDING"}}]
         self.sandbox.update(cohort="eval-42", hardware_group="g-1")
