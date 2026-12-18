@@ -49,10 +49,14 @@ call is attached again, under the tunnel's ID, for up to
 
 While a sandbox starts, ``prepare`` gets the first call's way ready in the
 background: it lists the gateways, starts connecting to each (TCP and TLS),
-and asks for the token. An API that issues tokens only once the sandbox is
-ready refuses that request, and the first call then asks again. None of it
-is required: whatever didn't work, the first call does as above. A gateway
-list older than ``PREPARED_LIST_MAX_AGE_SEC`` is listed again. The moment
+and asks for the token, all at once. An API that issues tokens only once the
+sandbox is ready refuses that request, and the first call then asks again.
+None of it is required: whatever didn't work, the first call does as above.
+The gateways are the same for every sandbox, so the sandboxes of one client
+share one list: it is listed by the first that needs it, while others that
+need it meanwhile wait for that answer, and listed again once it is older
+than ``PREPARED_LIST_MAX_AGE_SEC``, or once a sandbox could connect to none
+of its gateways or found none serving it. The moment
 the sandbox is seen ready (``sandbox_ready``), the token is asked for if it
 wasn't issued early, and a gateway is chosen, in the background, while the
 caller goes on; the first call waits for that choice rather than making
@@ -206,8 +210,8 @@ TUNNEL_CHUNK_BYTES = 64 << 10
 TUNNEL_RESUME_GRACE_SEC = 280.0
 # How long ``close`` waits for the sandbox to take the reset.
 TUNNEL_CLOSE_GRACE_SEC = 5.0
-# A gateway list ``prepare`` fetched is used by the first call up to this old;
-# an older one is listed again.
+# A gateway list, shared by the sandboxes of one client, is used up to this
+# old; an older one is listed again.
 PREPARED_LIST_MAX_AGE_SEC = 60.0
 # Choosing a gateway within this long of the sandbox being reported ready, a
 # gateway that answers but doesn't serve it yet is probed again after
@@ -287,7 +291,8 @@ async def _api_request(
     body: dict[str, object] | None = None,
     *,
     check_stopped: bool = True,
-) -> dict[str, Any]:
+    send: Callable[[], Awaitable[Any]] | None = None,
+) -> Any:
     """A request to Thunder's API that a call needs before it reaches the
     sandbox (a gateway token, the gateway list). What may pass is raised as
     ``_GatewayUnavailable``, so the call retries it within its grace period
@@ -296,8 +301,11 @@ async def _api_request(
     ``SandboxFailedError`` instead, if ``check_stopped``. A call sent early
     (``check_stopped`` false) raises any refusal as ``_GatewayUnavailable``:
     it then waits for the sandbox to start, which says why it didn't, and is
-    sent again, meeting a refusal that remains."""
+    sent again, meeting a refusal that remains. ``send``, if given, makes
+    the request instead (a request shared with other callers)."""
     try:
+        if send is not None:
+            return await send()
         return await client._request(method, path, body)
     except (ConnectionError, ServiceUnavailableError, RateLimitError) as exc:
         raise _GatewayUnavailable(f"Thunder is unavailable: {exc}") from exc
@@ -439,6 +447,76 @@ class _Gateways:
     addresses: tuple[str, ...]
     ca_bundle: bytes | None  # None: the gateways serve plaintext
     server_name: str | None
+
+
+def _parse_gateways(response: dict[str, Any]) -> _Gateways:
+    """The API's gateway list; ``_GatewayUnavailable`` if it lists none."""
+    addresses = tuple(
+        str(item["address"])
+        for item in response.get("gateways") or []
+        if isinstance(item, dict) and item.get("address")
+    )
+    if not addresses:
+        raise _GatewayUnavailable("Thunder listed no gateway")
+    ca = response.get("caBundle")
+    return _Gateways(
+        addresses,
+        ca.encode() if isinstance(ca, str) and ca else None,
+        str(response.get("serverName") or "") or None,
+    )
+
+
+class _GatewayList:
+    """The gateway list the sandboxes of one client share, with when it was
+    listed (time.monotonic(), when the request was sent). Listed by the
+    first sandbox that needs it; one that needs it while it is being listed
+    waits for that answer, failure included, rather than listing it too. A
+    list older than ``PREPARED_LIST_MAX_AGE_SEC``, or one ``forget`` was
+    called for, is listed again."""
+
+    def __init__(self) -> None:
+        self._listed: tuple[float, _Gateways] | None = None
+        self._listing: asyncio.Task[tuple[float, _Gateways]] | None = None
+
+    async def get(self, client: Client) -> tuple[float, _Gateways]:
+        listed = self._listed
+        if listed is not None and time.monotonic() - listed[0] <= PREPARED_LIST_MAX_AGE_SEC:
+            return listed
+        listing = self._listing
+        if listing is None or listing.get_loop() is not asyncio.get_running_loop():
+            listing = self._listing = asyncio.ensure_future(self._list(client))
+            # Retrieved even if every sandbox waiting on it was cancelled.
+            listing.add_done_callback(lambda done: done.cancelled() or done.exception())
+        # A caller cancelled doesn't cancel the others' answer.
+        return await asyncio.shield(listing)
+
+    async def _list(self, client: Client) -> tuple[float, _Gateways]:
+        try:
+            sent_at = time.monotonic()
+            listed = (sent_at, _parse_gateways(await client._request("GET", "/sandbox-gateway/gateways")))
+            self._listed = listed
+            return listed
+        finally:
+            if self._listing is asyncio.current_task():
+                self._listing = None
+
+    def forget(self, gateways: _Gateways) -> None:
+        """No gateway of ``gateways`` could be connected to, or served the
+        sandbox: the next sandbox to need the list lists it again, unless a
+        newer one has been listed meanwhile."""
+        if self._listed is not None and self._listed[1] is gateways:
+            self._listed = None
+
+
+# The gateway list of each client (see _GatewayList).
+_gateway_lists: weakref.WeakKeyDictionary[Client, _GatewayList] = weakref.WeakKeyDictionary()
+
+
+def _gateway_list(client: Client) -> _GatewayList:
+    gateways = _gateway_lists.get(client)
+    if gateways is None:
+        gateways = _gateway_lists[client] = _GatewayList()
+    return gateways
 
 
 @dataclass(eq=False)
@@ -772,11 +850,11 @@ class GRPCChannel(ExecutionChannel):
 
     async def _prepare_gateways(self) -> None:
         try:
-            gateways = await self._list_gateways()
+            listed_at, gateways = await self._list_gateways()
         except Exception:  # noqa: BLE001 - the first call lists them again, and reports why
             return
         # Kept at once, with no await between: close() finds what was opened.
-        self._prepared = _Prepared(time.monotonic(), gateways, _open_all(gateways))
+        self._prepared = _Prepared(listed_at, gateways, _open_all(gateways))
 
     async def _take_prepared(self) -> _Prepared | None:
         """What ``prepare`` got ready, once, if it is recent enough; a listing
@@ -871,25 +949,21 @@ class GRPCChannel(ExecutionChannel):
             return SandboxFailedError(f"sandbox {info.id} was stopped (status: {info.status.value})")
         return SandboxFailedError(f"sandbox {info.id}: its connection was closed")
 
-    async def _list_gateways(self) -> _Gateways:
+    async def _list_gateways(self) -> tuple[float, _Gateways]:
+        """The gateway list this client's sandboxes share, and when it was
+        listed (see ``_GatewayList``)."""
         # The API reports no gateway ready (GATEWAYS_UNAVAILABLE) as
         # unavailable, which is retried like any gateway outage.
-        response = await _api_request(
-            self._client, self._info, "GET", "/sandbox-gateway/gateways", check_stopped=not self.early
+        shared = _gateway_list(self._client)
+        listed: tuple[float, _Gateways] = await _api_request(
+            self._client,
+            self._info,
+            "GET",
+            "/sandbox-gateway/gateways",
+            check_stopped=not self.early,
+            send=lambda: shared.get(self._client),
         )
-        addresses = tuple(
-            str(item["address"])
-            for item in response.get("gateways") or []
-            if isinstance(item, dict) and item.get("address")
-        )
-        if not addresses:
-            raise _GatewayUnavailable("Thunder listed no gateway")
-        ca = response.get("caBundle")
-        return _Gateways(
-            addresses,
-            ca.encode() if isinstance(ca, str) and ca else None,
-            str(response.get("serverName") or "") or None,
-        )
+        return listed
 
     def _just_ready(self) -> bool:
         return self._ready_at is not None and time.monotonic() - self._ready_at < JUST_READY_SEC
@@ -977,7 +1051,7 @@ class GRPCChannel(ExecutionChannel):
             gateways, connections = prepared.gateways, prepared.connections
         else:
             # Connecting while the token is fetched.
-            gateways = await self._list_gateways()
+            _, gateways = await self._list_gateways()
             connections = _open_all(gateways)
         if self.early:
             return await self._select_early(gateways, connections)
@@ -997,6 +1071,9 @@ class GRPCChannel(ExecutionChannel):
                 # The token, which the caller's retry renews once, or the
                 # sandbox itself (gone, or ended), which fails the call.
                 raise refusals[0]
+            # Perhaps a list from before the gateways changed: the retry
+            # lists them again.
+            _gateway_list(self._client).forget(gateways)
             raise _GatewayUnavailable(
                 f"sandbox {self._sandbox_id}: no gateway can reach it (it may still be starting)"
             )
@@ -1017,6 +1094,7 @@ class GRPCChannel(ExecutionChannel):
                 if connection is not chosen:
                     await connection.channel.close(grace=None)
         if chosen is None:
+            _gateway_list(self._client).forget(gateways)
             raise _GatewayUnavailable(f"sandbox {self._sandbox_id}: no gateway could be connected to")
         self._gateways = gateways
         self._watch(chosen)

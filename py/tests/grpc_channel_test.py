@@ -544,10 +544,45 @@ class SelectTest(unittest.IsolatedAsyncioTestCase):
                 channel._prepared,
                 listed_at=channel._prepared.listed_at - direct.PREPARED_LIST_MAX_AGE_SEC - 1,
             )
+            # The client's shared list is as old.
+            shared = direct._gateway_list(channel._client)
+            listed_at, gateways = shared._listed
+            shared._listed = (listed_at - direct.PREPARED_LIST_MAX_AGE_SEC - 1, gateways)
             chosen = await channel._select()
         self.assertIsNot(chosen, stale)
         stale.channel.close.assert_awaited()
         self.assertEqual(channel._client._request.await_count, 2)
+
+    async def test_the_sandboxes_of_one_client_share_one_gateway_list(self) -> None:
+        # Listed once for every sandbox of the client, however many need it
+        # at once; a sandbox that finds no gateway in it lists it again.
+        assert direct is not None
+        first = self.channel([True])
+        listing = asyncio.Event()
+        answer = first._client._request.return_value
+
+        async def slow(*_: Any, **__: Any) -> Any:
+            await listing.wait()
+            return answer
+
+        first._client._request.side_effect = slow
+        others = [direct.GRPCChannel(first._client, lambda: mock.Mock(id=f"sbx-{i}")) for i in range(3)]
+        waiting = [asyncio.ensure_future(channel._list_gateways()) for channel in [first, *others]]
+        await asyncio.sleep(0)
+        listing.set()
+        lists = await asyncio.gather(*waiting)
+        self.assertEqual(first._client._request.await_count, 1)
+        self.assertEqual(len({id(gateways) for _, gateways in lists}), 1)
+        await others[0]._list_gateways()
+        self.assertEqual(first._client._request.await_count, 1)
+        direct._gateway_list(first._client).forget(lists[0][1])
+        await others[0]._list_gateways()
+        self.assertEqual(first._client._request.await_count, 2)
+        # Another client lists its own.
+        other_client = mock.Mock()
+        other_client._request = mock.AsyncMock(return_value=answer)
+        await direct.GRPCChannel(other_client, lambda: mock.Mock(id="sbx-9"))._list_gateways()
+        other_client._request.assert_awaited_once()
 
     async def test_closing_while_preparing_leaves_nothing_open(self) -> None:
         assert direct is not None
