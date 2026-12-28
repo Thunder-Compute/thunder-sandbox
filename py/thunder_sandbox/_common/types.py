@@ -80,7 +80,7 @@ class Pricing:
     """USD per resource-hour: per vCPU, per GiB of storage, per GiB of memory,
     and per GPU of each type; and the multipliers that scale a sandbox's
     whole rate. ``timing_sensitive_multiplier`` applies to a timing-sensitive
-    sandbox. ``broad_region_multiplier`` applies to a sandbox whose regions
+    sandbox, and ``eight_gpu_multiplier`` to one with 8 GPUs. ``broad_region_multiplier`` applies to a sandbox whose regions
     include a broad one (see ``Client.get_regions``), and
     ``narrow_region_multiplier`` to one whose regions are all narrow. A
     sandbox with no region has no region multiplier. A multiplier the API
@@ -91,6 +91,7 @@ class Pricing:
     memory_gib: float
     gpu: dict[GPUType, float]
     timing_sensitive_multiplier: float = 1.0
+    eight_gpu_multiplier: float = 1.0
     broad_region_multiplier: float = 1.0
     narrow_region_multiplier: float = 1.0
 
