@@ -527,6 +527,7 @@ class PricingTest(_ApiTest):
         "sandbox_storage_gb": 0.001,
         "sandbox_a6000": 1.0,
         "sandbox_timing_sensitive_multiplier": 1.5,
+        "sandbox_8x_gpu_multiplier": 1.5,
         "sandbox_broad_region_multiplier": 1.15,
         "sandbox_narrow_region_multiplier": 1.75,
     }
@@ -544,6 +545,7 @@ class PricingTest(_ApiTest):
         self.answers[("GET", "/pricing")] = [{"pricing": dict(self.RATES)}]
         pricing = await self.client.get_pricing_async()
         self.assertEqual(pricing.timing_sensitive_multiplier, 1.5)
+        self.assertEqual(pricing.eight_gpu_multiplier, 1.5)
         self.assertEqual(pricing.broad_region_multiplier, 1.15)
         self.assertEqual(pricing.narrow_region_multiplier, 1.75)
 
@@ -562,10 +564,11 @@ class PricingTest(_ApiTest):
         self.assertEqual(
             (
                 pricing.timing_sensitive_multiplier,
+                pricing.eight_gpu_multiplier,
                 pricing.broad_region_multiplier,
                 pricing.narrow_region_multiplier,
             ),
-            (1.0, 1.0, 1.0),
+            (1.0, 1.0, 1.0, 1.0),
         )
         self.assertAlmostEqual(
             await self.price(rates, timing_sensitive=True, region=["jp"]), self.BASE
@@ -606,3 +609,10 @@ class PricingTest(_ApiTest):
                 "gpu_type": "A6000", "gpu_count": 2}
         price = await self.price(spec=spec, timing_sensitive=True, region=["na-west"])
         self.assertAlmostEqual(price, (self.BASE + 2 * 1.0) * 1.5 * 1.75)
+
+    async def test_eight_gpus_are_multiplied(self) -> None:
+        spec = {"cpu_count": 4, "memory_gib": 32, "storage_gib": 50,
+                "gpu_type": "A6000", "gpu_count": 8}
+        self.assertAlmostEqual(await self.price(spec=spec), (self.BASE + 8 * 1.0) * 1.5)
+        price = await self.price(spec=spec, timing_sensitive=True)
+        self.assertAlmostEqual(price, (self.BASE + 8 * 1.0) * 1.5 * 1.5)
