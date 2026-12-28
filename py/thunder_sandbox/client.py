@@ -528,6 +528,7 @@ class Client:
                 and f"sandbox_{gpu.value.lower()}" in rates
             },
             timing_sensitive_multiplier=rate("sandbox_timing_sensitive_multiplier", 1.0),
+            eight_gpu_multiplier=rate("sandbox_8x_gpu_multiplier", 1.0),
             broad_region_multiplier=rate("sandbox_broad_region_multiplier", 1.0),
             narrow_region_multiplier=rate("sandbox_narrow_region_multiplier", 1.0),
         )
@@ -536,7 +537,7 @@ class Client:
         """Fetch current USD/hour resource rates, subject to API-side caching.
 
         Memory and storage rates are per GiB. Unpublished GPU rates are omitted.
-        The timing-sensitive and region multipliers scale a sandbox's whole
+        The timing-sensitive, 8-GPU and region multipliers scale a sandbox's whole
         rate (see ``Sandbox.get_price_per_second``); an unpublished one is 1.
         """
         return bridge().run(self.get_pricing_async())

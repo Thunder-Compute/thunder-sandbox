@@ -639,6 +639,8 @@ class Sandbox:
             total += resources.gpu_count * pricing.gpu[resources.gpu_type]
         if self._info.timing_sensitive:
             total *= pricing.timing_sensitive_multiplier
+        if resources.gpu_count == 8:
+            total *= pricing.eight_gpu_multiplier
         # Independent of timing sensitivity: one broad region among the
         # regions asked for makes the sandbox broad; only narrow ones, narrow.
         if self._info.region:
@@ -652,9 +654,10 @@ class Sandbox:
         """The sandbox's resources' aggregate USD/second at current rates.
 
         A timing-sensitive sandbox's rate is multiplied by the timing-sensitive
-        multiplier. Independently, a sandbox that asked for regions has its
-        rate multiplied by the broad-region multiplier if any of them is broad
-        (one of ``Client.get_regions``' ``broad``), else by the narrow-region
+        multiplier, and an 8-GPU sandbox's by the 8-GPU multiplier.
+        Independently, a sandbox that asked for regions has its rate
+        multiplied by the broad-region multiplier if any of them is broad (one
+        of ``Client.get_regions``' ``broad``), else by the narrow-region
         multiplier. A sandbox with no region has no region multiplier."""
         return bridge().run(self.get_price_per_second_async())
 
