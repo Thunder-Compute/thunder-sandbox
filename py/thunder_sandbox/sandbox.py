@@ -655,9 +655,9 @@ class Sandbox:
 
         A timing-sensitive sandbox's rate is multiplied by the timing-sensitive
         multiplier, and an 8-GPU sandbox's by the 8-GPU multiplier.
-        Independently, a sandbox that asked for regions has its
-        rate multiplied by the broad-region multiplier if any of them is broad
-        (one of ``Client.get_regions``' ``broad``), else by the narrow-region
+        Independently, a sandbox that asked for regions has its rate
+        multiplied by the broad-region multiplier if any of them is broad (one
+        of ``Client.get_regions``' ``broad``), else by the narrow-region
         multiplier. A sandbox with no region has no region multiplier."""
         return bridge().run(self.get_price_per_second_async())
 
