@@ -258,8 +258,9 @@ class _DockerIgnore:
                 pattern = pattern[1:].strip()
                 if not pattern:
                     raise InvalidRequestError(".dockerignore contains an empty negation")
-            pattern = pattern.strip("/")
-            if pattern:
+            # As Docker's ignorefile.ReadAll: filepath.Clean, then no leading slash.
+            pattern = posixpath.normpath(pattern).lstrip("/")
+            if pattern and pattern != ".":
                 rules.append(_IgnoreRule(_compile_ignore_pattern(pattern), negated))
                 if negated:
                     negated_patterns.append(pattern)
@@ -274,8 +275,26 @@ class _DockerIgnore:
         return excluded
 
     def could_include_descendant(self, directory: str) -> bool:
-        prefix = directory + "/"
-        return any(pattern.startswith(prefix) for pattern in self._negated_patterns)
+        return any(
+            _could_match_below(pattern, directory.split("/"))
+            for pattern in self._negated_patterns
+        )
+
+
+def _could_match_below(pattern: str, directory: list[str]) -> bool:
+    """Whether ``pattern`` could match a path strictly inside ``directory``."""
+    # A "/" can sit inside a character class, whose first "]" may be literal.
+    if "\\" in pattern or re.search(r"\[[!^]?\]?[^\]]*/", pattern):
+        return True
+    segments = pattern.split("/")
+    for index, segment in enumerate(segments):
+        if index == len(directory):
+            return True
+        if "**" in segment:
+            return True
+        if not _compile_ignore_pattern(segment).fullmatch(directory[index]):
+            return False
+    return False
 
 
 def _compile_ignore_pattern(pattern: str) -> re.Pattern[str]:

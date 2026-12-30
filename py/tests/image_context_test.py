@@ -10,7 +10,9 @@ import tarfile
 import tempfile
 import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from thunder_sandbox import image as image_module
@@ -92,6 +94,75 @@ class DirectoryTest(ContextTestCase):
         self.assertEqual(names, sorted(names))
         self.assertLess(names.index("a"), names.index("a/b"))
         self.assertLess(names.index("a/b"), names.index("a/b/c.txt"))
+
+
+class IgnorePatternTest(ContextTestCase):
+    def write(self, *names: str) -> None:
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+
+    def test_a_pattern_is_cleaned_as_docker_cleans_it(self) -> None:
+        self.write(".env", "node_modules/a.js", "build/out/x", "app/main.py")
+        for pattern, excluded in (
+            ("./.env", ".env"),
+            ("app/../.env", ".env"),
+            ("./node_modules", "node_modules/a.js"),
+            ("build//out", "build/out/x"),
+        ):
+            with self.subTest(pattern=pattern):
+                (self.root / ".dockerignore").write_text(pattern + "\n")
+                members = self.members()
+                self.assertNotIn(excluded, members)
+                self.assertIn("app/main.py", members)
+
+    def test_an_exception_is_cleaned_too(self) -> None:
+        self.write(".env", "app/main.py")
+        (self.root / ".dockerignore").write_text("*\n!./app\n")
+        members = self.members()
+        self.assertIn("app/main.py", members)
+        self.assertNotIn(".env", members)
+
+    def test_a_wildcard_exception_enters_excluded_directories(self) -> None:
+        self.write("app/x.py", "app/sub/y.py", "app/data.bin")
+        (self.root / ".dockerignore").write_text("*\n!**/*.py\n")
+        members = self.members()
+        self.assertIn("app/x.py", members)
+        self.assertIn("app/sub/y.py", members)
+        self.assertNotIn("app/data.bin", members)
+        self.assertNotIn("app", members)
+
+    def test_an_exception_starting_with_a_wildcard_reaches_a_nested_file(self) -> None:
+        self.write("app/requirements.txt", "app/other.txt")
+        (self.root / ".dockerignore").write_text("*\n!*/requirements.txt\n")
+        members = self.members()
+        self.assertIn("app/requirements.txt", members)
+        self.assertNotIn("app/other.txt", members)
+
+    def test_an_exception_with_a_slash_in_a_class_does_not_crash(self) -> None:
+        self.write("app/x.py", "app/y.txt")
+        for pattern in ("[]a/b[c]", "[!]a/b[c]"):
+            with self.subTest(pattern=pattern):
+                (self.root / ".dockerignore").write_text(f"*\n!{pattern}\n")
+                self.assertNotIn("app/y.txt", self.members())
+
+    def test_an_excluded_directory_no_exception_reaches_is_not_walked(self) -> None:
+        self.write("node_modules/a.py", "app/x.py")
+        (self.root / ".dockerignore").write_text("node_modules\napp\n!app/*.py\n")
+        walked: list[str] = []
+        real_walk = os.walk
+
+        def walk(*args: Any, **kwargs: Any) -> Iterator[tuple[str, list[str], list[str]]]:
+            for entry in real_walk(*args, **kwargs):
+                walked.append(Path(entry[0]).name)
+                yield entry
+
+        with mock.patch.object(image_module.os, "walk", walk):
+            members = self.members()
+        self.assertIn("app/x.py", members)
+        self.assertIn("app", walked)
+        self.assertNotIn("node_modules", walked)
 
 
 class SymlinkTest(ContextTestCase):
