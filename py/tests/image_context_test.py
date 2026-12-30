@@ -140,6 +140,13 @@ class IgnorePatternTest(ContextTestCase):
         self.assertIn("app/requirements.txt", members)
         self.assertNotIn("app/other.txt", members)
 
+    def test_an_exception_with_a_slash_in_a_class_does_not_crash(self) -> None:
+        self.write("app/x.py", "app/y.txt")
+        for pattern in ("[]a/b[c]", "[!]a/b[c]"):
+            with self.subTest(pattern=pattern):
+                (self.root / ".dockerignore").write_text(f"*\n!{pattern}\n")
+                self.assertNotIn("app/y.txt", self.members())
+
     def test_an_excluded_directory_no_exception_reaches_is_not_walked(self) -> None:
         self.write("node_modules/a.py", "app/x.py")
         (self.root / ".dockerignore").write_text("node_modules\napp\n!app/*.py\n")

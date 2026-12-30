@@ -283,7 +283,8 @@ class _DockerIgnore:
 
 def _could_match_below(pattern: str, directory: list[str]) -> bool:
     """Whether ``pattern`` could match a path strictly inside ``directory``."""
-    if "\\" in pattern or re.search(r"\[[^\]]*/", pattern):
+    # A "/" can sit inside a character class, whose first "]" may be literal.
+    if "\\" in pattern or re.search(r"\[[!^]?\]?[^\]]*/", pattern):
         return True
     segments = pattern.split("/")
     for index, segment in enumerate(segments):
